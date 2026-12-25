@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-25
+
 ### Added
 
 - A function returned from a `mounted` handler is called when the element is removed, after its `removed` handler, so an effect can be stopped with `mounted() { return effect(…); }`. This includes a function that an existing handler happens to return.
@@ -20,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `render()` into an SVG or MathML target creates elements in its namespace. Set `namespaceURI` to override it.
 - A re-mounted element keeps the nodes of its static `children`, including content rendered into it since, instead of building them again.
 - Siblings removed by one `children` update receive `removed` in document order instead of in reverse.
+- An effect created after a write, in the same tick, is no longer run a second time for that write: it has already read the new value. An effect that relied on the second run, such as to run after ones created before it, has to run itself again.
 - An error thrown by a binding during a re-mount is always reported through `reportError`, never thrown by `render()`, and no longer keeps the elements after it from mounting.
 - Types: `this` in handlers and property functions is an `HTMLElement` instead of a `Node`, and a function may declare another element type, such as `this: HTMLInputElement`, `this: SVGElement`, or `this: MathMLElement`. The cast `this as SVGElement` no longer compiles: declare the type instead.
 
@@ -230,7 +233,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Legacy JavaScript source and test files.
 - Manually maintained `types/*.d.ts` declaration files.
 
-[unreleased]: https://github.com/meefik/neux/compare/v0.19.0...HEAD
+[unreleased]: https://github.com/meefik/neux/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/meefik/neux/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/meefik/neux/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/meefik/neux/compare/v0.17.3...v0.18.0
 [0.17.3]: https://github.com/meefik/neux/compare/v0.17.2...v0.17.3
