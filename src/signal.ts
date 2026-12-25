@@ -11,6 +11,8 @@
 import {
   getOrCreate,
   hasOwn,
+  inPass,
+  PASS,
   RAW_KEY,
   report,
   RUN,
@@ -20,9 +22,9 @@ import {
 /** Internal runtime state used for tracking active effects per context. */
 interface Runtime {
   /** The effect whose getter is running; unset inside `untrack()`, a signal write, or an effect setter, so reads there are not tracked. */
-  active?: Effect | null;
-  /** The effect whose getter is running a signal setter or `untrack()`, so writes made there count as that effect's own. */
-  writer?: Effect | null;
+  active?: Subscriber | null;
+  /** The effect whose getter is running a signal getter, a signal setter, or `untrack()`, so writes made there count as that effect's own. */
+  writer?: Subscriber | null;
   /** Effects to re-run on the next trigger; unset when none is scheduled. */
   pending?: Set<Effect> | null;
 }
@@ -30,8 +32,11 @@ interface Runtime {
 /** Context object that carries runtime metadata keyed by `RUNTIME_KEY`. */
 type Context = Record<PropertyKey, Runtime>;
 
-/** The effects subscribed to each key of an object. */
-type Deps = Map<PropertyKey, Set<Effect>>;
+/** The subscribers of a key and, if it is a getter, its cached value. */
+type Subscribers = Set<Subscriber> & { memo?: Memo };
+
+/** The subscribers of each key of an object. */
+type Deps = Map<PropertyKey, Subscribers>;
 
 /** A reactive effect and its subscriptions. */
 interface Effect {
@@ -41,6 +46,18 @@ interface Effect {
   /** Re-runs the effect; an error disposes it and is reported, so the caller keeps running. */
   run: () => void;
 }
+
+/** The cached value of a signal getter, dropped with the last subscriber of its key. */
+interface Memo {
+  subs: Effect["subs"];
+  value?: unknown;
+  /** The pass in which `value` was computed. */
+  pass?: number;
+  /** Queues the effects that read the getter. */
+  notify: () => void;
+}
+
+type Subscriber = Effect | Memo;
 
 /** The one proxy of each wrapped object. */
 const PROXIES = new WeakMap<object, Record<PropertyKey, unknown>>();
@@ -60,6 +77,24 @@ function isClass(fn: Function): boolean {
   return Object.getOwnPropertyDescriptor(fn, "prototype")?.writable === false;
 }
 
+/** Checks whether `key` is an own getter; inherited ones are not checked, as class instances are unsupported. */
+function isGetter(obj: object, key: PropertyKey): boolean {
+  return !!Object.getOwnPropertyDescriptor(obj, key)?.get;
+}
+
+/**
+ * Checks whether several readers of a getter can use one value. A DOM node has
+ * one place in the document, so each reader needs its own. An array is copied
+ * for each reader, which would lose the extra keys of, say, a `match()` result.
+ */
+function isShareable(value: unknown): boolean {
+  const raw = unwrap(value);
+  return Array.isArray(raw)
+    ? Object.keys(raw).length === raw.length &&
+        !raw.some((item) => unwrap(item)?.nodeType)
+    : !raw?.nodeType;
+}
+
 /** Runs the effects queued by the writes since the last trigger, each once. */
 function trigger(runtime: Runtime): void {
   const effects = [...runtime.pending!];
@@ -67,7 +102,9 @@ function trigger(runtime: Runtime): void {
   runtime.pending = null;
   // Creation order runs an outer effect before the ones it created, so it can
   // dispose them before they re-run against state they no longer fit.
-  for (const eff of effects.sort((a, b) => a.id - b.id)) eff.run();
+  inPass(() => {
+    for (const eff of effects.sort((a, b) => a.id - b.id)) eff.run();
+  });
 }
 
 /** Runs `fn` with the given tracking state, then restores the caller's. */
@@ -104,13 +141,16 @@ function getRuntime(thisArg: Record<PropertyKey, any> | void): Runtime {
   return (getContext(thisArg)[RUNTIME_KEY] ||= {});
 }
 
-/** Unsubscribes an effect from all tracked properties, dropping keys left without subscribers. */
-function unsubscribe(eff: Effect): void {
+/** Unsubscribes an effect or a cached getter from all tracked properties, dropping keys left without subscribers. */
+function unsubscribe(eff: Subscriber): void {
   for (const [deps, key] of eff.subs) {
     // A key's set is only dropped once empty, so it still holds the effect.
     const subs = deps.get(key)!;
     subs.delete(eff);
-    if (!subs.size) deps.delete(key);
+    if (!subs.size) {
+      deps.delete(key);
+      if (subs.memo) unsubscribe(subs.memo);
+    }
   }
   eff.subs.clear();
 }
@@ -131,24 +171,37 @@ function wrap(
   /** The function bound to the proxy for each method read from it. */
   let methods: WeakMap<object, unknown> | undefined;
 
-  /** Subscribes the running effect to `key`. */
+  /** Subscribes the running effect to `key`, and returns the cache if it is a getter. */
   const track = (key: PropertyKey) => {
     const active = ctx[RUNTIME_KEY]?.active;
     if (!active) return;
-    const subs = getOrCreate(deps, key, () => new Set<Effect>());
+    const subs = getOrCreate(deps, key, () => {
+      const created: Subscribers = new Set();
+      if (isGetter(data, key))
+        created.memo = { subs: new Set(), notify: () => schedule(key) };
+      return created;
+    });
     // Record the subscription once per run; a repeated read adds nothing.
-    if (subs.has(active)) return;
-    subs.add(active);
-    active.subs.add([deps, key]);
+    if (!subs.has(active)) {
+      subs.add(active);
+      active.subs.add([deps, key]);
+    }
+    return subs.memo;
   };
 
   /** Queues the effects subscribed to `key`, one timer per context. */
   const schedule = (key: PropertyKey) => {
     const runtime = ctx[RUNTIME_KEY];
-    for (const eff of deps.get(key) ?? []) {
+    const subs = deps.get(key);
+    if (subs?.memo) subs.memo.pass = 0;
+    for (const eff of subs ?? []) {
       // An effect is not re-run by its own writes, such as the `length` that
       // `push()` reads and then writes.
-      if (eff === (runtime.active ?? runtime.writer)) continue;
+      if (eff === runtime.active || eff === runtime.writer) continue;
+      if ("notify" in eff) {
+        eff.notify();
+        continue;
+      }
       if (!runtime.pending) {
         runtime.pending = new Set();
         setTimeout(trigger, 0, runtime);
@@ -160,17 +213,37 @@ function wrap(
   const proxy = new Proxy(data, {
     get(obj, prop, recv) {
       if (prop === RAW_KEY) return obj;
-      track(prop);
+      const memo = track(prop);
+      // The getter may have been deleted since. An object that inherits from the
+      // signal is another `this` for it.
+      if (memo && recv === proxy && isGetter(obj, prop)) {
+        if (memo.pass !== PASS.id) {
+          const runtime = ctx[RUNTIME_KEY];
+          unsubscribe(memo);
+          // Writes made by the getter count as the reading effect's own, too.
+          memo.value = runAs(
+            runtime,
+            memo,
+            runtime.writer ?? runtime.active,
+            () => Reflect.get(obj, prop, recv),
+          );
+          memo.pass = isShareable(memo.value) ? PASS.id : 0;
+        }
+        const { value } = memo;
+        // Each reader gets its own array, so it may sort it. A signal list is not copied.
+        return memo.pass && Array.isArray(value) && !(value as any)[RAW_KEY]
+          ? value.slice()
+          : value;
+      }
       const val = Reflect.get(obj, prop, recv);
       const isFn = typeof val === "function";
       // Checked by prototype, so a plain object with its own `constructor` key is wrapped too.
       const proto =
         typeof val === "object" && val && Object.getPrototypeOf(val);
-      // An own getter computes its value on every read, so it is never cached or
-      // wrapped. Inherited ones are not checked: class instances are unsupported.
+      // The value of a getter is not wrapped.
       if (
         !(isFn || proto === Object.prototype || proto === Array.prototype) ||
-        Object.getOwnPropertyDescriptor(obj, prop)?.get
+        isGetter(obj, prop)
       )
         return val;
       if (!isFn) return wrap(val as Record<PropertyKey, unknown>, ctx);
@@ -213,7 +286,7 @@ function wrap(
       // but writes made by a setter still count as its own.
       // A context that no effect uses has no runtime yet, and may be frozen.
       const runtime = ctx[RUNTIME_KEY] ?? {};
-      const ok = runAs(runtime, null, runtime.active ?? runtime.writer, () => {
+      const ok = runAs(runtime, null, runtime.writer ?? runtime.active, () => {
         old = obj[prop];
         return Reflect.set(obj, prop, val, recv);
       });
@@ -284,6 +357,12 @@ function wrap(
  * keep frozen data outside the signal.
  * Defining a property with `Object.defineProperty()` does not re-run effects;
  * assign it instead.
+ * A getter that effects or bindings read is computed at most once per update
+ * pass (a batch of effect re-runs, a `render()` call, or a `refresh` event),
+ * and again after a write to a property it reads. They share its value: each
+ * gets its own copy of an array that the getter builds, but the same object. DOM
+ * nodes, and arrays that contain them, are not shared. Anywhere else, such as in
+ * an event handler or in {@link untrack}, a getter is computed on every read.
  * Writes and deletions schedule one batched re-run per tick of the dependent
  * effects: an effect re-runs once, however many of its properties changed.
  *
@@ -368,7 +447,7 @@ export function signal<
 export function untrack<T = any>(this: object | void, fn: () => T): T {
   const runtime = getRuntime(this);
   // Writes made inside still count as the running effect's own.
-  return runAs(runtime, null, runtime.active ?? runtime.writer, fn);
+  return runAs(runtime, null, runtime.writer ?? runtime.active, fn);
 }
 
 /**
@@ -453,7 +532,7 @@ export function effect(
     // An effect created inside another effect's getter, `untrack()`, or a
     // signal setter tracks its own reads, and its writes, including its
     // setter's, are not the caller's.
-    const value = runAs(runtime, eff, null, getter);
+    const value = inPass(() => runAs(runtime, eff, null, getter));
     // Disposed during its own run, the effect drops the reads it tracked after that.
     if (run < 0) unsubscribe(eff);
     // A pending promise is dropped once the effect re-runs or is disposed.

@@ -27,6 +27,28 @@ export function unwrap(value: any): any {
 }
 
 /**
+ * The current update pass: a getter that effects read is computed once in each.
+ * A new `id` drops every cached value.
+ *
+ * @internal
+ */
+export const PASS = { id: 0, depth: 0 };
+
+/**
+ * Runs `fn` as an update pass, or as a part of the one that is running.
+ *
+ * @internal
+ */
+export function inPass<T>(fn: () => T): T {
+  if (!PASS.depth++) PASS.id++;
+  try {
+    return fn();
+  } finally {
+    PASS.depth--;
+  }
+}
+
+/**
  * Reports an error without throwing, so the caller keeps running: through
  * `reportError` where available (so it reaches `window.onerror`), otherwise to
  * the console.

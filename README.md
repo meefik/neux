@@ -342,7 +342,33 @@ state.list.push({ text: "Item 3" });
 delete state.double;
 ```
 
-A computed getter is re-evaluated on every read, so an effect that reads it re-runs whenever a property the getter reads changes.
+An effect or binding that reads a computed getter re-runs whenever a property the getter reads changes. The getter is computed once per update (a batch of re-runs, a `render()` call, or a `refresh` event) and its value is shared, so many rows can use one lookup:
+
+```js
+const board = signal({
+  columns: [{ title: "To do", cards: [{ id: 1, text: "Test" }] }],
+  get columnOf() {
+    return new Map(
+      this.columns.flatMap((column) =>
+        column.cards.map((card) => [card.id, column]),
+      ),
+    );
+  },
+});
+
+const Card = (card) => ({
+  dataset: { id: card.id },
+  textContent: () => `${board.columnOf.get(card.id)?.title}: ${card.text}`,
+});
+```
+
+Because effects and bindings share the value:
+
+- **Do not change an object that a getter returns**, as the others see the change. An array that the getter builds is safe: each reader gets its own copy, so `state.sorted.reverse()` affects no one else. The items are not copied, and neither is a signal list returned as is (`return this.items`).
+- **Use a method for a value that must be new on every call**, such as `nextId()`, or that can be used only once, such as an iterator. Methods are never cached.
+- **Do not change plain (non-signal) data in an effect, binding, or lifecycle handler** that a getter reads: the others may still get the old value in the same update. Changed elsewhere, it is read again in the next update or `refresh`.
+
+DOM nodes, and arrays that contain them, are not shared: each reader gets new ones. Outside effects and bindings, such as in event handlers, and inside `untrack()`, a getter is computed on every read.
 
 - Nested plain objects and arrays are reactive too. Class instances, `Map`, `Set`, `Date`, and objects with a null prototype are returned as is and are not reactive: replace them instead of mutating them. Do not pass a class instance to `signal()` itself.
 - `signal()` does not copy the object you pass: changing the signal changes that object. Pass `structuredClone(data)` to keep the original as it is.
@@ -409,7 +435,7 @@ A `children` function re-runs when the list changes, but only the DOM nodes that
   ```
 
 - **Use functions for properties** such as `checked` or `value` (`checked: () => item.done`). They are not compared, so a plain value is ignored when the existing child is kept.
-- **Do not search the data in the functions of every row**, such as `state.items.find(…)`: each row then depends on the whole list, and with 1,000 rows one change can take seconds. Pass the row what it needs instead, such as its item and the list it is in: `column.cards.map((card) => Card(card, column))`. Searching in event handlers is fine.
+- **Do not search the data in the functions of every row**, such as `state.items.find(…)`: each row then depends on the whole list, and with 1,000 rows one change can take seconds. Pass the row what it needs instead, such as its item and the list it is in: `column.cards.map((card) => Card(card, column))`. Or let a [getter](#reactive-signals) build a `Map` once for all rows. Searching in event handlers is fine.
 - Shadow roots and the `content` of a `template` are not compared either, so children that differ only there need a unique attribute too.
 
 ### Async functions

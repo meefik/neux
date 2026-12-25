@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A signal getter is computed once per update (a batch of effect re-runs, a `render()` call, or a `refresh` event) for all effects and bindings that read it, instead of on every read. With 1,000 rows that share a lookup, an update takes milliseconds instead of seconds. Each reader still gets its own copy of an array that the getter builds, but another object is shared, so do not change it. Use a method for a value that must be new on every call. DOM nodes are not shared, and event handlers and `untrack()` still compute the getter on every read.
 - An element property, `className`, or `children` that is `null` or `undefined` from the start, including on the first run of a function, is not written: `tabIndex: undefined` no longer adds `tabindex="-1"`, and the classes and child nodes from `use` or `textContent` are kept. Pass `[]` to remove them.
 - Only a `use` string with a `<` or inner whitespace is parsed as markup. Any other is a selector, so an invalid tag name such as `"a/b"` throws instead of rendering an empty `div`.
 - `render()` into an SVG or MathML target creates elements in its namespace. Set `namespaceURI` to override it.

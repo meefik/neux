@@ -2021,6 +2021,70 @@ suite("render", async () => {
     equal(runs, 1);
   });
 
+  await test("computes a getter on every read in a `mounted` handler", () => {
+    let plain = 1;
+    const state = signal({
+      get value() {
+        return plain;
+      },
+    });
+    const seen: number[] = [];
+
+    render(
+      {
+        on: {
+          mounted() {
+            seen.push(state.value);
+            plain = 2;
+            seen.push(state.value);
+          },
+        },
+      },
+      body,
+    );
+
+    deepEqual(seen, [1, 2]);
+  });
+
+  await test("renders the DOM nodes of a getter in every place, and refreshes its plain data", async () => {
+    let plain = "x";
+    const state = signal({
+      get icon() {
+        return domWindow.document.createElement("i");
+      },
+      get icons() {
+        return [domWindow.document.createElement("i")];
+      },
+      get text() {
+        return plain;
+      },
+    });
+    const place = () => ({
+      children: [
+        { tagName: "b", children: () => state.icon },
+        { tagName: "p", children: () => state.icons },
+      ],
+    });
+    const seen: unknown[] = [];
+
+    const el = render<HTMLElement>({
+      children: [place(), place(), { tagName: "u", title: () => state.text }],
+    });
+    const last = el.lastChild as HTMLElement;
+    render({
+      children: () => {
+        plain = state.text + "y";
+        last.dispatchEvent(new domWindow.CustomEvent("refresh"));
+        seen.push(last.title);
+        return null;
+      },
+    });
+
+    equal(el.querySelectorAll("b > i").length, 2);
+    equal(el.querySelectorAll("p > i").length, 2);
+    deepEqual(seen, ["xy"], "a refresh within a pass drops the cached value");
+  });
+
   await test("does not mount a node that a `mounted` handler removes first", async () => {
     const log: string[] = [];
     const state = signal({ n: 0 });

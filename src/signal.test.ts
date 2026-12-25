@@ -51,7 +51,7 @@ suite("signal", async () => {
     equal(s.nested.x, 2, "replacement is re-wrapped");
   });
 
-  await test("tracks computed properties, evaluating a getter on every read", async () => {
+  await test("tracks computed properties", async () => {
     const s = signal({
       mode: "a",
       get label() {
@@ -67,6 +67,148 @@ suite("signal", async () => {
     s.mode = "a";
     await tick();
     equal(seen, "A", "an effect re-runs with the new function");
+  });
+
+  await test("computes a getter once per pass for all effects, and again after a write", async () => {
+    let calls = 0;
+    const s = signal({
+      list: [3, 1],
+      get sum() {
+        calls++;
+        return this.list.reduce((a, b) => a + b, 0);
+      },
+      get double() {
+        return this.sum * 2;
+      },
+    });
+    const seen: number[] = [];
+    const stops = [0, 1].map((i) =>
+      effect(() => {
+        seen[i] = s.sum + s.double;
+      }),
+    );
+    calls = 0;
+    s.list.push(2);
+    equal(s.sum, 6, "a read outside effects is never stale");
+    equal(calls, 1);
+    await tick();
+    deepEqual(seen, [18, 18], "every reader re-runs, also through a getter");
+    equal(calls, 2, "one computation serves the whole pass");
+    effect(() => {
+      s.list[0] = 10;
+      seen[0] = s.sum;
+    })();
+    equal(seen[0], 13, "a write within the pass drops the cached value");
+    await tick();
+    stops.forEach((stop) => stop());
+    calls = 0;
+    s.list.push(1);
+    await tick();
+    equal(calls, 0, "an unread getter is not computed");
+  });
+
+  await test("computes a getter that reads plain data anew in each pass", async () => {
+    let rate = 2;
+    const s = signal({
+      n: 1,
+      get price() {
+        return rate * 10;
+      },
+    });
+    const seen: number[] = [];
+    track(() => s.price);
+    effect(() => {
+      seen.push(s.n && s.price);
+    });
+    rate = 3;
+    s.n++;
+    await tick();
+    deepEqual(seen, [20, 30]);
+  });
+
+  await test("gives each reader of a getter its own array, and shares other values", () => {
+    const s = signal({
+      items: [3, 1, 2],
+      text: "a1",
+      get sorted() {
+        return this.items.filter(() => true);
+      },
+      get same() {
+        return this.items;
+      },
+      get match() {
+        return this.text.match(/\d/);
+      },
+      get map() {
+        return new Map();
+      },
+    });
+    effect(() => {
+      deepEqual(s.sorted.sort(), [1, 2, 3]);
+      deepEqual(s.sorted, [3, 1, 2], "sorting one copy leaves the others");
+      equal(s.same === s.items, true, "a signal list is not copied");
+      equal(s.match?.index, 1, "an array keeps its extra keys");
+      equal(s.map === s.map, true, "another object is shared");
+      equal(untrack(() => s.map) === s.map, false, "untrack() computes anew");
+    });
+  });
+
+  await test("does not cache a getter that throws, or for an inheriting object", () => {
+    let fail = true;
+    const s = signal({
+      name: "base",
+      get label() {
+        if (fail) throw new Error("label");
+        return this.name;
+      },
+    });
+    const child = Object.create(s, { name: { value: "child" } });
+    effect(() => {
+      throws(() => s.label, /label/);
+      fail = false;
+      equal(s.label, "base");
+      equal(child.label, "child", "the getter runs with its own `this`");
+    });
+  });
+
+  await test("reads a plain value that replaces a deleted getter", async () => {
+    const s = signal<{ n: number; v: any }>({
+      n: 1,
+      get v() {
+        return this.n;
+      },
+    });
+    const seen: number[] = [];
+    [0, 1].forEach((i) => effect(() => (seen[i] = s.v?.x)));
+    delete s.v;
+    s.v = { x: 1 };
+    await tick();
+    s.v.x = 2;
+    await tick();
+    deepEqual(seen, [2, 2], "the new object is reactive for every reader");
+  });
+
+  await test("does not re-run an effect for writes made by a getter it reads", async () => {
+    const s = signal({
+      n: 0,
+      set next(v) {
+        this.n = v;
+      },
+      get next() {
+        this.next = this.n + 1;
+        return untrack(() => ++this.n);
+      },
+    });
+    const own = track(() => [s.n, s.next]);
+    const other = track(() => s.n);
+    await tick();
+    await tick();
+    equal(own.count, 1, "the write is the effect's own");
+    equal(other.count, 1, "an effect created later has read the new value");
+    s.n = 5;
+    await tick();
+    await tick();
+    equal(own.count, 2);
   });
 
   await test("does not re-run effects for an unchanged write or a delete of a missing key", async () => {

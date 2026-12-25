@@ -36,7 +36,7 @@ Without a bundler, import from `https://esm.sh/neux`, or load `https://unpkg.com
 const state = signal({
   count: 0,
   items: [{ id: 1, text: "First", done: false }],
-  // computed: re-evaluated on every read, tracked through the fields it reads
+  // computed: tracked through the fields it reads, computed once per update for all bindings
   get activeCount() {
     return this.items.filter((i) => !i.done).length;
   },
@@ -50,6 +50,7 @@ const state = signal({
 
 - A **signal** is a `Proxy` of a plain object or array. Effects and bindings track what they read, also through getters and methods, and keys that do not exist yet. Writes, including `delete` and array methods, schedule one batched re-run per tick (`setTimeout`); to read the updated DOM, first `await new Promise((r) => setTimeout(r))`.
 - `signal()` does not copy: writes change the object you pass. Pass `structuredClone(data)` if the caller still needs it unchanged. To copy a signal, use spread or JSON: `structuredClone(state)` throws.
+- **Getters are shared:** all bindings and effects of one update (a batch of re-runs, a `render()`, a `refresh`) get the same value. So do not change an object that a getter returns (an array that it builds is safe: each reader gets a copy), and do not change plain data that a getter reads from inside a binding, effect, or lifecycle handler. Use a **method**, which is never cached, for a value that must be new on every call (`nextId()`) or can be used only once (an iterator). DOM nodes are not shared. In event handlers and `untrack()`, a getter is computed on every read.
 - `sort()` and `reverse()` change the list itself: in a getter or binding use a copy, `[...this.items].sort(…)`.
 - Nested plain objects and arrays are reactive too, including ones assigned later (`state.items = []`). Class instances, `Map`, `Set`, `Date`, and null-prototype objects are not: replace them instead of mutating them, and do not pass one to `signal()` itself.
 - An item read from a signal is a proxy (the same one on every read), not the original: `state.items.includes(original)` is `false`. Compare a field such as `id`, or an item read from the signal (`state.selected === state.items[0]` works). Such items can be put back or moved to another list: `state.done.push(state.items[0])`.
@@ -242,7 +243,7 @@ When the list changes, each new child is compared with the existing ones (`isEqu
   });
   ```
 
-- Do not search the data (`find`, `findIndex`, `some`) in the bindings of every row, for the item or for the list it is in: with 1,000 rows, one change takes seconds. Pass both to the row instead: `column.cards.map((card) => Card(card, column))`. Searching in event handlers is fine.
+- Do not search the data (`find`, `findIndex`, `some`) in the bindings of every row, for the item or for the list it is in: with 1,000 rows, one change takes seconds. Pass both to the row instead: `column.cards.map((card) => Card(card, column))`. For other lookups, let one getter return a `Map` that all rows read. Searching in event handlers is fine.
 - Bind properties such as `checked` or `value` (`checked: () => item.done`). They are not compared, so a plain `checked: item.done` is lost when the old child is kept.
 - Shadow roots and `template` content are not compared either: children that differ only there need the attribute too.
 - The rule also applies to a `Node` you return, such as a cached component: if an equal child is there, yours is not shown.

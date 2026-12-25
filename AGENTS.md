@@ -46,6 +46,17 @@ Run one test file with `node --import tsx --test src/signal.test.ts`.
 - **TypeDoc on all exports**: concise prose, with `@param`, `@returns`, and `@throws` as needed.
 - **Comments**: start each module with a summary (a TypeDoc `@module` block in public modules, a `//` line in internal ones). Internal functions and types may have a short doc comment. All other comments explain _why_ (quirks, non-obvious ordering, fail-closed rules), never _what_: if code needs that, simplify it. No banners or change history.
 
+## Getter Cache
+
+A signal getter is computed once per **update pass** (`inPass()` in `helpers.ts`: a trigger, an effect run, a `render()`, a `refresh`), so that many bindings can share one lookup. Keep these rules when changing `signal.ts` or `render.ts`:
+
+- The cache lives on the subscribers of the getter's key and goes with the last one. Only tracked reads use it: event handlers and `untrack()` always compute.
+- A value never outlives its pass, as getters may read plain data. A write to a property the getter read drops it at once; `refresh` starts a new pass (`PASS.id++`), even inside another one.
+- Every reader gets its own copy of an array, but not of a returned signal list, which must stay reactive.
+- Never cached: DOM nodes and arrays that hold them (a node has one place in the document), arrays with extra keys or holes (a copy would lose them), getters that throw, and reads through an object that inherits from the signal.
+- Writes made by a getter count as the reading effect's own, or the effect would re-run forever.
+- Not handled, but documented in `README.md` and `SKILL.md`: changing a returned object, a getter that must give a new or single-use value on every read, and plain data changed within a pass.
+
 ## Testing
 
 - Put tests next to the source (`src/**/*.test.ts`) and structure them as **Arrange → Act → Assert**.

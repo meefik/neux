@@ -9,7 +9,15 @@
  * @module render
  */
 
-import { getOrCreate, hasOwn, report, RUN, unwrap } from "./helpers.js";
+import {
+  getOrCreate,
+  hasOwn,
+  inPass,
+  PASS,
+  report,
+  RUN,
+  unwrap,
+} from "./helpers.js";
 import { effect } from "./signal.js";
 
 /** XML namespace URIs for auto-detection and explicit assignment. */
@@ -307,11 +315,11 @@ function release(node: StatefulNode, discard?: boolean): void {
 function build<T>(context: object | void, fn: () => T): T {
   depth++;
   try {
-    return fn();
+    return inPass(fn);
   } finally {
-    // An effect getter may call `render()`. A throwaway effect keeps it from
-    // subscribing to what the handlers read, or missing what they write.
-    if (!--depth) effect.call(context, flushMounts)();
+    // An effect getter may call `render()`. The setter of a throwaway effect keeps
+    // it from subscribing to what the handlers read, or missing what they write.
+    if (!--depth) effect.call(context, () => {}, flushMounts)();
   }
 }
 
@@ -595,6 +603,8 @@ function createNodes(
     const keys = (e as CustomEvent).detail;
     // Listed first, as a map that re-runs replaces the bindings of its keys.
     const stops = [...applied].map(([key, { stop }]) => [key, stop] as const);
+    // The plain data that getters read may have changed within this pass.
+    PASS.id++;
     for (const [key, stop] of stops) {
       if (!keys || [keys].flat().includes(key)) (stop as any)?.[RUN]();
     }
