@@ -1,8 +1,13 @@
 import { suite, test, before, after } from "node:test";
-import { equal, deepEqual, ok } from "node:assert/strict";
+import { equal, deepEqual, ok, throws } from "node:assert/strict";
 import { setTimeout as wait } from "node:timers/promises";
 import { JSDOM } from "jsdom";
-import { render, type NodeConfigList } from "./render";
+import {
+  render,
+  type ElementConfig,
+  type ElementLifecycle,
+  type NodeConfigList,
+} from "./render";
 import { signal } from "./signal";
 
 const tick = () => wait(0);
@@ -202,6 +207,16 @@ suite("render", async () => {
       "span",
       "selector whitespace is ignored",
     );
+    equal(
+      render<HTMLElement>({ use: "p#a:1.md:flex.w-1/2" }).outerHTML,
+      '<p id="a:1" class="md:flex w-1/2"></p>',
+      "other characters do not make it markup",
+    );
+    equal(
+      render<HTMLElement>({ use: "plain text" }).outerHTML,
+      "<div></div>",
+      "markup without an element",
+    );
 
     const el2 = render<HTMLElement>({
       use: "<span></span>",
@@ -339,6 +354,35 @@ suite("render", async () => {
     }
   });
 
+  await test("a render that throws releases the nodes it built", async () => {
+    const state = signal({ n: 0 });
+    let runs = 0;
+    let mounted = 0;
+    const child = {
+      textContent: () => (runs++, `${state.n}`),
+      on: { mounted: () => mounted++ },
+    };
+    const title = () => {
+      throw new Error("boom");
+    };
+    const before = body.childNodes.length;
+
+    throws(() => render({ children: [child], title }, body), /boom/);
+    throws(() => render([child, { title }], body), /boom/);
+    throws(() => render({ children: [child] }, "#"), { name: "SyntaxError" });
+    // A document that already has a root element rejects another one.
+    const full = domWindow.document as unknown as Element;
+    throws(() => render({ children: [child] }, full), {
+      name: "HierarchyRequestError",
+    });
+    state.n++;
+    await tick();
+
+    equal(runs, 3, "each child ran once and does not re-run");
+    equal(mounted, 0, "no child is mounted");
+    equal(body.childNodes.length, before, "nothing is inserted");
+  });
+
   await test("a supplied node equal to an existing child is not released", async () => {
     const state = signal({ n: 0, useShared: false });
     // Distinguishable only through the reactive `n`, so at first it equals the child.
@@ -391,6 +435,34 @@ suite("render", async () => {
     state.n = 1;
     await tick();
     equal(host.textContent, "v1", "and it stays live in the DOM");
+  });
+
+  await test("an equal child that Neux did not build is replaced", async () => {
+    const state = signal({ title: "a" });
+    let clicks = 0;
+    const button = {
+      tagName: "button",
+      title: () => state.title,
+      on: { click: () => clicks++ },
+    };
+    const markup = '<button title="a"></button>';
+    const same = render<HTMLElement>({
+      use: `<div>${markup}</div>`,
+      children: [button],
+    });
+    const moved = render<HTMLElement>({
+      use: `<div>${markup}<i></i></div>`,
+      children: [{ use: "i" }, button],
+    });
+
+    same.querySelector("button")!.click();
+    moved.querySelector("button")!.click();
+    state.title = "b";
+    await tick();
+
+    equal(clicks, 2, "the handlers are attached");
+    equal(same.innerHTML, '<button title="b"></button>');
+    equal(moved.innerHTML, '<i></i><button title="b"></button>');
   });
 
   await test("an existing child reused by identity is not taken by an equal sibling", async () => {
@@ -604,7 +676,7 @@ suite("render", async () => {
   await test("respects a bound signal context and accepts a signal as config", async () => {
     const ctx = {};
     const state = signal.bind(ctx)({ text: "text" });
-    const el = render.bind(ctx)({ textContent: () => state.text });
+    const [el] = render.bind(ctx)([{ textContent: () => state.text }]);
     equal(el.textContent, "text");
 
     state.text = "updated";
@@ -626,6 +698,40 @@ suite("render", async () => {
     state.counter = 2;
     await wait(5);
     equal(el.textContent, "2", "latest async value is applied");
+  });
+
+  await test("binds `this` to the node in configs and maps read from a signal", () => {
+    const log: unknown[] = [];
+    function read(this: unknown) {
+      log.push(this);
+      return "red";
+    }
+    const state = signal({
+      items: [
+        { title: read, style: { color: read }, on: { click: read }, data: {} },
+      ],
+      attrs: { lang: read },
+      count: 0,
+      inc() {
+        this.count++;
+      },
+    });
+
+    const el = render<HTMLElement>({
+      attributes: () => state.attrs,
+      children: () => state.items,
+      on: { click: state.inc },
+    });
+    const child = el.firstChild as HTMLElement & { data: unknown };
+    // Bubbles to `el`, so both handlers run.
+    child.click();
+
+    deepEqual(
+      log.map((node) => [el, child].indexOf(node as typeof child)),
+      [0, 1, 1, 1],
+    );
+    equal(state.count, 1, "a method of the state keeps its own `this`");
+    equal(child.data, state.items[0].data, "an object value stays reactive");
   });
 
   await test("reconciles children: reorder, insert, remove, clear", async () => {
@@ -738,31 +844,34 @@ suite("render", async () => {
     equal(counts.map((c) => c.count.mounted).join(), "1,1,1");
   });
 
-  await test("fires mounted and removed top-down", async () => {
+  await test("fires mounted and removed top-down, siblings in order", async () => {
     const order: string[] = [];
     const state = signal({ show: true });
     render(
       {
         tagName: "ul",
         children: () =>
-          state.show && {
-            tagName: "li",
-            on: logger(order, "li"),
-            children: [{ tagName: "b", on: logger(order, "b") }],
-          },
+          state.show && [
+            {
+              tagName: "li",
+              on: logger(order, "li"),
+              children: [{ tagName: "b", on: logger(order, "b") }],
+            },
+            { tagName: "li", on: logger(order, "next") },
+          ],
       },
       body,
     );
     const take = () => order.splice(0).join();
-    equal(take(), "li,b", "initial mount is top-down");
+    equal(take(), "li,b,next", "initial mount is top-down");
 
     state.show = false;
     await tick();
-    equal(take(), "-li,-b", "removal is top-down");
+    equal(take(), "-li,-b,-next", "removal is top-down");
 
     state.show = true;
     await tick();
-    equal(take(), "li,b", "re-mount is top-down");
+    equal(take(), "li,b,next", "re-mount is top-down");
   });
 
   await test("rebuilds bindings when an element is re-mounted", async () => {
@@ -900,6 +1009,58 @@ suite("render", async () => {
     equal(wrapper.textContent, "two", "fresh child reflects current state");
   });
 
+  await test("a binding that throws on re-mount does not stop the other nodes", async () => {
+    const state = signal({ show: true, fail: false, n: 0 });
+    const log: string[] = [];
+    const item = (id: string, title?: () => string) =>
+      render<HTMLElement>({
+        title,
+        children: [{ tagName: "b", textContent: () => `${id}${state.n}` }],
+        on: {
+          mounted: () => log.push(`+${id}`),
+          removed: () => log.push(`-${id}`),
+        },
+      });
+    const failing = item("a", () => {
+      if (state.fail) throw new Error("boom");
+      return "ok";
+    });
+    const items = [failing, item("b")];
+    const errors: unknown[] = [];
+    const g = globalThis as { reportError?: (e: unknown) => void };
+    const prev = g.reportError;
+    g.reportError = (e) => errors.push(e);
+    try {
+      const host = render<HTMLElement>(
+        { children: () => (state.show ? items : []) },
+        body,
+      );
+      state.show = false;
+      await tick();
+      log.length = 0;
+
+      state.fail = true;
+      state.show = true;
+      await tick();
+      state.n = 1;
+      await tick();
+      equal(errors.length, 1, "the error is reported once");
+      deepEqual(log, ["+a", "+b"], "both are mounted");
+      equal(host.textContent, "a1b1", "and their children stay reactive");
+
+      state.show = false;
+      await tick();
+      state.fail = false;
+      state.show = true;
+      await tick();
+      equal(log.filter((e) => e === "-a").length, 1, "`removed` is paired");
+      equal(failing.title, "ok", "the next re-mount builds the binding again");
+      host.remove();
+    } finally {
+      g.reportError = prev;
+    }
+  });
+
   await test("re-mount reaches text nodes it rebuilds, leaving none armed", async () => {
     const state = signal({ text: "one", show: true });
     const mountedText: string[] = [];
@@ -1001,6 +1162,21 @@ suite("render", async () => {
       ["a>b", "b>undefined", "c>d"],
       "a change from a cleared binding does not fire",
     );
+  });
+
+  await test("does not emit updated for a repeated NaN", async () => {
+    const state = signal({ n: 0 });
+    const { details, on } = updates();
+    render({ ratio: () => state.n / 0, on });
+    equal(details.length, 0);
+
+    state.n = NaN;
+    await tick();
+    equal(details.length, 0);
+
+    state.n = 1;
+    await tick();
+    equal(details.length, 1, "a change from NaN fires");
   });
 
   await test("does not emit updated for a className that resolves to the same classes", async () => {
@@ -1272,10 +1448,12 @@ suite("render", async () => {
       tagName: "input",
       maxLength: () => state.a,
       max: () => state.b,
+      attributes: { "x.y": () => state.a, x: () => state.b },
     });
     state.a = 7;
     await tick();
     equal(el.maxLength, 7, "longer key stays reactive");
+    equal(el.getAttribute("x.y"), "7", "also one with a dot");
   });
 
   await test("attaches a shadow root with adopted stylesheets and updates its children", async () => {
@@ -1477,5 +1655,858 @@ suite("render", async () => {
     equal(render(f, body), f, "a fragment is returned as is");
     deepEqual(log.slice(3), ["r"], "a rendered fragment's children mount");
     body.lastChild!.remove();
+  });
+
+  await test("leaves a property alone while its value is nullish", async () => {
+    const state = signal<{ tab?: number | null }>({});
+    const el = render<HTMLElement>({
+      id: undefined,
+      title: null,
+      textContent: undefined,
+      tabIndex: () => state.tab,
+    });
+    equal(el.outerHTML, "<div></div>", "nothing is written");
+
+    state.tab = 0;
+    await tick();
+    equal(el.getAttribute("tabindex"), "0");
+
+    state.tab = null;
+    await tick();
+    equal(el.tabIndex, -1, "a cleared binding restores the original");
+
+    el.tabIndex = 2;
+    state.tab = undefined;
+    await tick();
+    equal(el.tabIndex, 2, "and restores it only once");
+
+    state.tab = 0;
+    await tick();
+    state.tab = null;
+    await tick();
+    equal(el.tabIndex, 2, "a later write saves the value it replaces");
+  });
+
+  await test("releases an element rendered into a wrapper that was added to a mounted parent", async () => {
+    const state = signal({ show: true, text: "a" });
+    const { count, on } = lifecycle();
+    const host = render<HTMLElement>({
+      children: () => state.show && { tagName: "section" },
+    });
+    const wrapper = domWindow.document.createElement("div");
+    host.firstChild!.appendChild(wrapper);
+    const inner = render({ textContent: () => state.text, on }, wrapper);
+
+    state.show = false;
+    await tick();
+    state.text = "b";
+    await tick();
+
+    deepEqual(count, { mounted: 1, removed: 1 });
+    equal(inner.textContent, "a", "the binding is released");
+  });
+
+  await test("a cleared property removes only the attribute it added", async () => {
+    const state = signal<{ ids: number[]; val: string | null; attr?: string }>({
+      ids: [1],
+      val: "5",
+    });
+    const ul = render<HTMLElement>({
+      tagName: "ul",
+      children: () =>
+        state.ids.map((textContent) => ({
+          tagName: "li",
+          textContent,
+          id: () => state.val,
+          title: () => state.val,
+          tabIndex: () => state.val,
+        })),
+    });
+    const marked = render<HTMLElement>({
+      use: '<p title="a"></p>',
+      title: () => state.val,
+    });
+    const input = render<HTMLInputElement>({
+      tagName: "input",
+      value: () => state.val,
+      attributes: { value: () => state.attr },
+    });
+    const first = ul.firstChild;
+    state.attr = "b";
+    await tick();
+
+    state.val = null;
+    await tick();
+    equal(ul.innerHTML, "<li>1</li>");
+    equal(marked.outerHTML, '<p title="a"></p>', "an attribute from before");
+    equal(input.getAttribute("value"), "b", "set through `attributes`");
+
+    state.ids = [1, 2];
+    await tick();
+    equal(ul.firstChild, first, "the diff keeps the element");
+  });
+
+  await test("keeps reordered children whose attributes were set late or cleared", async () => {
+    // The first two differ only in word order, so they share a lookup key.
+    const ids = ["x a b y", "x b a y", "c"];
+    const state = signal<{ ids: string[]; late?: string; cls: string | null }>({
+      ids,
+      cls: "on",
+    });
+    const ul = render<HTMLElement>({
+      tagName: "ul",
+      children: () =>
+        state.ids.map((textContent) => ({
+          tagName: "li",
+          textContent,
+          className: () => state.cls,
+          title: () => state.late,
+          tabIndex: 0,
+        })),
+    });
+    const [a, b, c] = ul.children;
+
+    state.late = "t";
+    state.cls = null;
+    await tick();
+    equal(a.hasAttribute("class"), false, "no empty `class` is left");
+
+    state.ids = [ids[2], ids[1], ids[0]];
+    await tick();
+    deepEqual(
+      [...ul.children].map((el) => [a, b, c].indexOf(el)),
+      [2, 1, 0],
+    );
+  });
+
+  await test("does not move the kept children around removed ones", async () => {
+    const state = signal({ ids: ["a", "b", "c", "d"] });
+    const ul = render<HTMLElement>(
+      {
+        tagName: "ul",
+        children: () =>
+          state.ids.map((id) => ({
+            tagName: "li",
+            tabIndex: 0,
+            dataset: { id },
+          })),
+      },
+      body,
+    );
+    const focused = ul.children[2] as HTMLElement;
+    focused.focus();
+
+    state.ids = ["b", "c", "d", "e"];
+    await tick();
+
+    equal(ul.children[1], focused, "kept");
+    equal(domWindow.document.activeElement, focused, "and still focused");
+    ul.remove();
+  });
+
+  await test("moves a kept child with moveBefore where available", async () => {
+    const proto = domWindow.Element.prototype as unknown as {
+      moveBefore?: (node: Node, ref: Node | null) => void;
+    };
+    const moved: Array<string | null> = [];
+    proto.moveBefore = function (this: Node, node, ref) {
+      moved.push(node.textContent);
+      this.insertBefore(node, ref);
+    };
+    try {
+      const state = signal({ ids: ["a", "b", "c"] });
+      const items = () =>
+        state.ids.map((id) => ({ tagName: "li", textContent: id }));
+      const ul = render<HTMLElement>({ tagName: "ul", children: items }, body);
+
+      state.ids = ["c", "a", "b", "d"];
+      await tick();
+
+      equal(ul.textContent, "cabd");
+      deepEqual(moved, ["c"], "not for a new child");
+      ul.remove();
+    } finally {
+      delete proto.moveBefore;
+    }
+  });
+
+  await test("renders the children of a template into its content", async () => {
+    const state = signal({ show: true, text: "a" });
+    const log: string[] = [];
+    let item!: Node;
+    const template: ElementConfig = {
+      tagName: "template",
+      on: logger(log, "template"),
+      children: () => [
+        {
+          tagName: "b",
+          textContent() {
+            item = this;
+            return state.text;
+          },
+          on: logger(log, "item"),
+        },
+      ],
+    };
+    const host = render<HTMLElement>({
+      children: () => state.show && template,
+    });
+    equal(host.innerHTML, "<template><b>a</b></template>");
+    equal((host.firstChild as HTMLTemplateElement).content.firstChild, item);
+
+    state.show = false;
+    await tick();
+    state.text = "b";
+    await tick();
+
+    deepEqual(log, ["template", "item", "-template", "-item"]);
+    equal(item.textContent, "a", "the binding is released");
+  });
+
+  await test("reordering reused elements fires no lifecycle events", async () => {
+    const log: string[] = [];
+    const [a, b, c, d] = ["a", "b", "c", "d"].map((name) =>
+      render({ tagName: "p", on: logger(log, name) }),
+    );
+    const state = signal({ list: [a, b, c, d] });
+    const host = render({ children: () => state.list });
+    log.length = 0;
+
+    state.list = [c, a, d, b];
+    await tick();
+
+    deepEqual([...host.childNodes], [c, a, d, b]);
+    deepEqual(log, []);
+  });
+
+  await test("renders into the content of a template target", async () => {
+    const state = signal({ show: true });
+    const { count, on } = lifecycle();
+    const template = domWindow.document.createElement("template");
+    const host = render({ children: () => state.show && template });
+
+    const item = render({ tagName: "b", on }, template);
+    equal(template.content.firstChild, item);
+    equal(host.firstChild, template);
+    state.show = false;
+    await tick();
+
+    deepEqual(count, { mounted: 1, removed: 1 });
+  });
+
+  await test("clears the nodes of a first children list that the DOM rejected midway", async (t) => {
+    const report = t.mock.method(console, "error", () => {});
+    const state = signal({ show: true });
+    const el = domWindow.document.createElement("div");
+    const ancestor = render({ children: [el] }) as Node;
+
+    render({ use: el, children: () => (state.show ? ["a", ancestor] : null) });
+    equal(report.mock.callCount(), 1, "the rejection is reported");
+    state.show = false;
+    await tick();
+
+    equal(el.childNodes.length, 0);
+  });
+
+  await test("applies multiple before the options and selectedIndex after them", () => {
+    const options = (...selected: boolean[]) =>
+      selected.map((selected) => ({ tagName: "option", selected }));
+
+    const multiple = render<HTMLSelectElement>({
+      tagName: "select",
+      children: options(true, true, false),
+      multiple: true,
+    });
+    const single = render<HTMLSelectElement>({
+      tagName: "select",
+      selectedIndex: 2,
+      children: options(false, false, false),
+    });
+
+    equal(multiple.selectedOptions.length, 2, "every selection is kept");
+    equal(single.selectedIndex, 2);
+  });
+
+  await test("applies value after the keys it depends on", async () => {
+    const state = signal({ values: ["a", "b"], value: "b" });
+    const select = render<HTMLSelectElement>({
+      tagName: "select",
+      value: () => state.value,
+      children: () =>
+        state.values.map((value) => ({ tagName: "option", value })),
+    });
+    equal(select.value, "b", "listed before children");
+
+    state.values = ["a", "b", "c"];
+    state.value = "c";
+    await tick();
+    equal(select.value, "c", "both changed in one update");
+
+    const range = render<HTMLInputElement>({
+      tagName: "input",
+      value: 150,
+      type: "range",
+      max: 200,
+    });
+    equal(range.value, "150", "listed before type and max");
+  });
+
+  await test("tracks the items of a signal list or map returned as is", async () => {
+    const state = signal<{
+      items: NodeConfigList;
+      names: string[];
+      style: Record<string, string>;
+    }>({ items: ["a", ["b"]], names: ["x"], style: { color: "red" } });
+    const el = render<HTMLElement>({
+      className: () => state.names,
+      style: () => state.style,
+      children: () => state.items,
+    });
+
+    (state.items[1] as NodeConfigList).push("c");
+    state.names.push("y");
+    state.style.color = "blue";
+    await tick();
+
+    equal(el.textContent, "abc", "a nested list");
+    equal(el.className, "x y");
+    equal(el.style.color, "blue");
+  });
+
+  await test("a re-mount keeps static children instead of building them again", async () => {
+    const { document } = domWindow;
+    const fragment = document.createDocumentFragment();
+    fragment.append("text");
+    let clicks = 0;
+    const state = signal({ show: true, count: 0 });
+    const el = render<HTMLElement>({
+      // Applied again on a re-mount, which empties the element.
+      textContent: "",
+      children: [
+        fragment,
+        {
+          use: document.createElement("div"),
+          shadowRootMode: "open",
+          title: () => String(state.count),
+          on: { click: () => clicks++ },
+        },
+      ],
+    });
+    render({ children: () => state.show && el }, body);
+    const nodes = [...el.childNodes];
+
+    state.show = false;
+    await tick();
+    state.show = true;
+    await tick();
+    state.count = 1;
+    await tick();
+
+    deepEqual([...el.childNodes], nodes);
+    const child = nodes[1] as HTMLElement;
+    child.click();
+    equal(clicks, 1, "the listener is attached once");
+    equal(child.title, "1", "the bindings are rebuilt");
+    body.replaceChildren();
+  });
+
+  await test("a re-mount keeps content rendered into an element with static children", async () => {
+    const state = signal({ show: true, count: 0 });
+    const el = render<HTMLElement>({
+      children: [{ tagName: "i", textContent: () => state.count }],
+    });
+    render({ children: () => state.show && el }, body);
+    render({ tagName: "b", textContent: () => state.count }, el);
+
+    state.show = false;
+    await tick();
+    render("text", el);
+    state.show = true;
+    await tick();
+    state.count = 1;
+    await tick();
+
+    equal(el.innerHTML, "<i>1</i><b>1</b>text");
+    body.replaceChildren();
+  });
+
+  await test("a supplied element dropped with its wrapper is live when shown later", async () => {
+    const state = signal({ view: 0, count: 0 });
+    const { count, on } = lifecycle();
+    const build = (on?: ReturnType<typeof lifecycle>["on"]) =>
+      render<HTMLElement>({
+        children: [{ tagName: "b", textContent: () => state.count, on }],
+      });
+    const [first, second] = [build(), build(on)];
+    const views = [
+      () => ({ tagName: "i", children: [first] }),
+      () => ({ tagName: "i", children: [second] }),
+      () => second,
+    ];
+    render({ children: () => views[state.view]() }, body);
+    deepEqual(count, { mounted: 1, removed: 0 }, "rendered without a target");
+
+    state.view = 1;
+    await tick();
+    ok(body.contains(first), "the equal wrapper is kept");
+    deepEqual(count, { mounted: 1, removed: 1 }, "dropped");
+
+    state.view = 2;
+    await tick();
+    state.count = 1;
+    await tick();
+    equal(second.textContent, "1");
+    deepEqual(count, { mounted: 2, removed: 1 }, "shown");
+    body.replaceChildren();
+  });
+
+  await test("clears a property whose default is rejected or whose attribute has another name", async () => {
+    const errors: unknown[] = [];
+    const { reportError } = globalThis;
+    globalThis.reportError = (e) => errors.push(e);
+    try {
+      const state = signal<{ max: number | null; id: string | null }>({
+        max: 5,
+        id: "a",
+      });
+      const input = render<HTMLElement>({
+        tagName: "input",
+        maxLength: () => state.max,
+      });
+      const label = render<HTMLElement>({
+        tagName: "label",
+        htmlFor: () => state.id,
+      });
+      const link = render<HTMLElement>({
+        tagName: "a",
+        relList: () => state.id,
+      });
+
+      state.max = null;
+      state.id = null;
+      await tick();
+
+      equal(input.outerHTML, "<input>");
+      equal(label.outerHTML, "<label></label>");
+      equal(link.outerHTML, "<a></a>");
+      deepEqual(errors, []);
+    } finally {
+      globalThis.reportError = reportError;
+    }
+  });
+
+  await test("clears a custom element property that reflects its original value", async () => {
+    class Reflecting extends domWindow.HTMLElement {
+      #label = "none";
+      get label() {
+        return this.#label;
+      }
+      set label(value: string) {
+        this.#label = value;
+        this.setAttribute("label", value);
+      }
+    }
+    domWindow.customElements.define("x-reflecting", Reflecting);
+    const state = signal<{ label: string | null }>({ label: "a" });
+    const el = render<Reflecting>({
+      tagName: "x-reflecting",
+      label: () => state.label,
+    });
+
+    state.label = null;
+    await tick();
+
+    equal(el.label, "none");
+    equal(el.hasAttribute("label"), false);
+  });
+
+  await test("mounts and releases what a custom element renders into its closed shadow root", async () => {
+    const state = signal({ show: true, n: 0 });
+    const { count, on } = lifecycle();
+    let runs = 0;
+    class ClosedShadow extends domWindow.HTMLElement {
+      constructor() {
+        super();
+        render(
+          { textContent: () => (runs++, `${state.n}`), on },
+          this.attachShadow({ mode: "closed" }),
+        );
+      }
+    }
+    domWindow.customElements.define("closed-shadow", ClosedShadow);
+    render<HTMLElement>({
+      children: () => state.show && { tagName: "closed-shadow" },
+    });
+    deepEqual(count, { mounted: 1, removed: 0 });
+
+    state.show = false;
+    await tick();
+    state.n++;
+    await tick();
+
+    deepEqual(count, { mounted: 1, removed: 1 });
+    equal(runs, 1, "the binding is released");
+  });
+
+  await test("nullish className and children keep what the element has", () => {
+    for (const empty of [null, undefined]) {
+      const el = render<HTMLElement>({
+        use: "<p class='card'><b>x</b></p>",
+        className: empty,
+        classList: empty,
+        children: empty,
+      });
+      equal(el.outerHTML, '<p class="card"><b>x</b></p>');
+    }
+  });
+
+  await test("elements inherit the namespace of the render target", () => {
+    const svg = render<Element>({ tagName: "svg" });
+    const fo = render<Element>({ tagName: "foreignObject" }, svg);
+
+    const circle = render<Element>({ tagName: "circle" }, svg);
+    const div = render<Element>({ tagName: "div" }, fo);
+
+    equal(circle.namespaceURI, svg.namespaceURI);
+    equal(div.namespaceURI, body.namespaceURI, "HTML inside foreignObject");
+  });
+
+  await test("ignores a refresh event that bubbles from a descendant", () => {
+    let runs = 0;
+    const el = render<HTMLElement>({
+      title: () => `${runs++}`,
+      children: [{ tagName: "b" }],
+    });
+
+    el.firstChild!.dispatchEvent(
+      new domWindow.CustomEvent("refresh", { bubbles: true }),
+    );
+
+    equal(runs, 1);
+  });
+
+  await test("does not mount a node that a `mounted` handler removes first", async () => {
+    const log: string[] = [];
+    const state = signal({ n: 0 });
+    let runs = 0;
+    let data = ["a", "b"];
+    const item = (id: string): ElementConfig => ({
+      tagName: "li",
+      id,
+      title: () => (id === "b" && runs++, `${state.n}`),
+      on: {
+        ...logger(log, id),
+        mounted() {
+          log.push(id);
+          if (id !== "a") return;
+          data = ["a"];
+          refresh(this.parentElement!);
+        },
+      },
+    });
+
+    render({ tagName: "ul", children: () => data.map(item) }, body);
+    runs = 0;
+    state.n++;
+    await tick();
+
+    deepEqual(log, ["a"]);
+    equal(runs, 0, "the binding is released");
+  });
+
+  await test("calls the function returned from `mounted` once per removal", async () => {
+    const state = signal({ show: true });
+    const log: string[] = [];
+    // The same element each time, so it is re-mounted instead of built again.
+    const el = render({
+      on: {
+        mounted() {
+          log.push("mounted");
+          return (...args: unknown[]) => log.push(`stop ${args.length}`);
+        },
+        removed: () => log.push("removed"),
+      },
+    });
+    render({ children: () => state.show && el }, body);
+
+    for (const show of [false, true, false]) {
+      state.show = show;
+      await tick();
+    }
+
+    const cycle = ["mounted", "removed", "stop 0"];
+    deepEqual(log, [...cycle, ...cycle]);
+  });
+
+  await test("calls the function returned from `mounted` at once when the handler removed the element", () => {
+    const state = signal({ show: true });
+    let stops = 0;
+    const host = render({
+      children: () =>
+        state.show && {
+          on: {
+            mounted() {
+              state.show = false;
+              refresh(this.parentElement!);
+              return () => stops++;
+            },
+          },
+        },
+    });
+
+    equal(host.childNodes.length, 0);
+    equal(stops, 1);
+  });
+
+  await test("types `this` as an HTMLElement unless the function declares another type", () => {
+    const seen: unknown[] = [];
+    const wrapped: Partial<ElementLifecycle> = {
+      mounted() {
+        seen.push(this.localName);
+      },
+    };
+
+    const [input, svg] = render<HTMLElement[]>(
+      [
+        {
+          tagName: "input",
+          className() {
+            return this.dataset.kind ?? "none";
+          },
+          on: {
+            click() {
+              seen.push(this.dataset);
+            },
+            input(this: HTMLInputElement) {
+              seen.push(this.value);
+            },
+          },
+        },
+        {
+          tagName: "svg",
+          className(this: SVGElement) {
+            return this.localName;
+          },
+          on: {
+            click(this: SVGElement) {
+              seen.push(this.ownerSVGElement);
+            },
+            mounted(e) {
+              wrapped.mounted?.call(this, e);
+            },
+            // The type that `this` had before is still accepted.
+            removed(this: Node) {},
+          },
+        },
+      ],
+      body,
+    );
+    input.dispatchEvent(new domWindow.Event("click"));
+    input.dispatchEvent(new domWindow.Event("input"));
+    svg.dispatchEvent(new domWindow.Event("click"));
+
+    deepEqual([input.className, svg.getAttribute("class")], ["none", "svg"]);
+    deepEqual(seen, ["svg", input.dataset, "", null]);
+  });
+
+  await test("releases the children of an element removed by its own `mounted`", async () => {
+    const state = signal({ n: 0 });
+    let runs = 0;
+    let show = true;
+    const host = domWindow.document.createElement("div");
+    const child = { title: () => (runs++, `${state.n}`) };
+
+    render(
+      {
+        children: () =>
+          show && {
+            children: [child],
+            on: {
+              mounted() {
+                show = false;
+                refresh(host.firstElementChild!);
+              },
+            },
+          },
+      },
+      body.appendChild(host),
+    );
+    runs = 0;
+    state.n++;
+    await tick();
+
+    equal(runs, 0);
+  });
+
+  await test("releases a descendant that an ancestor's `mounted` replaces first", async () => {
+    const log: string[] = [];
+    const state = signal({ n: 0 });
+    let id = "old";
+    let runs = 0;
+    const list = {
+      children: () => {
+        const own = id;
+        return {
+          id: own,
+          title: () => (own === "old" && runs++, `${state.n}`),
+          on: logger(log, own),
+        };
+      },
+    };
+
+    render(
+      {
+        children: [list],
+        on: {
+          mounted() {
+            id = "new";
+            refresh(this.firstElementChild!);
+          },
+        },
+      },
+      body,
+    );
+    runs = 0;
+    state.n++;
+    await tick();
+
+    deepEqual(log, ["new"]);
+    equal(runs, 0, "the binding is released");
+  });
+
+  await test("does not mount a rebuilt child that a re-mount handler replaces", async () => {
+    const log: string[] = [];
+    const state = signal({ show: true });
+    let id = "a";
+    const el = render<HTMLElement>({
+      children: () => ({ id, on: logger(log, id) }),
+      on: {
+        mounted() {
+          if (id !== "b") return;
+          id = "c";
+          refresh(this);
+        },
+      },
+    });
+    render({ children: () => state.show && el }, body);
+    state.show = false;
+    await tick();
+    id = "b";
+    log.length = 0;
+
+    state.show = true;
+    await tick();
+
+    deepEqual(log, ["c"]);
+  });
+
+  await test("keeps content when a function is nullish on its first run", async () => {
+    const state = signal<{ value?: string | null }>({});
+    const el = render<HTMLElement>({
+      use: "<p class='card'><b>x</b></p>",
+      className: () => state.value,
+      children: () => state.value,
+    });
+    equal(el.outerHTML, '<p class="card"><b>x</b></p>');
+
+    state.value = "new";
+    await tick();
+    state.value = null;
+    await tick();
+
+    equal(el.outerHTML, "<p></p>", "a later nullish value clears");
+  });
+
+  await test("a failed render leaves nothing in the target", () => {
+    const { count, on } = lifecycle();
+    const target = body.appendChild(domWindow.document.createElement("div"));
+    target.innerHTML = "<i></i>";
+
+    throws(() => render(["text", { on }, domWindow.document], target));
+
+    equal(target.innerHTML, "<i></i>");
+    equal(count.mounted, 0);
+  });
+
+  await test("a `mounted` handler neither subscribes nor writes as the function that calls render()", async () => {
+    const state = signal({ id: 0, ready: 0, other: 0 });
+    let runs = 0;
+    const el = render<HTMLElement>(
+      {
+        children: () => {
+          runs++;
+          const text = `ready ${state.ready}`;
+          const child = render({
+            id: `i${state.id}`,
+            children: {
+              on: {
+                mounted() {
+                  void state.other;
+                  state.ready = state.id;
+                },
+              },
+            },
+          });
+          return [text, child];
+        },
+      },
+      body,
+    );
+    state.id = 1;
+    await tick();
+    await tick();
+    equal(el.firstChild!.nodeValue, "ready 1", "the write re-runs it");
+    const before = runs;
+
+    state.other++;
+    await tick();
+
+    equal(runs, before, "the read does not");
+  });
+
+  await test("a rejected child still mounts and releases its siblings", async () => {
+    const errors: unknown[] = [];
+    const g = globalThis as { reportError?: (e: unknown) => void };
+    const prev = g.reportError;
+    g.reportError = (e) => errors.push(e);
+    try {
+      const log: string[] = [];
+      const state = signal({ step: 0, value: 0 });
+      let runs = 0;
+      const item = (id: string) => ({
+        id,
+        on: logger(log, id),
+        title: () => {
+          runs++;
+          return `${state.value}`;
+        },
+      });
+      let el: Node;
+      el = render(
+        {
+          children: () => {
+            if (state.step === 0) return [item("a")];
+            // An element cannot contain itself, so the DOM rejects it.
+            return state.step === 1 ? [item("b"), el] : [];
+          },
+        },
+        body,
+      );
+
+      state.step = 1;
+      await tick();
+      deepEqual(log, ["a", "-a", "b"]);
+      state.step = 2;
+      await tick();
+      deepEqual(log, ["a", "-a", "b", "-b"]);
+      runs = 0;
+      state.value++;
+      await tick();
+
+      equal(runs, 0, "no removed element keeps its bindings");
+      equal(errors.length, 1);
+    } finally {
+      g.reportError = prev;
+    }
   });
 });

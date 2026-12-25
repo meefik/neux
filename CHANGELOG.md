@@ -7,14 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A function returned from a `mounted` handler is called when the element is removed, after its `removed` handler, so an effect can be stopped with `mounted() { return effect(…); }`. This includes a function that an existing handler happens to return.
+- `ElementFunction` type for handlers and property functions.
+
+### Changed
+
+- An element property, `className`, or `children` that is `null` or `undefined` from the start, including on the first run of a function, is not written: `tabIndex: undefined` no longer adds `tabindex="-1"`, and the classes and child nodes from `use` or `textContent` are kept. Pass `[]` to remove them.
+- Only a `use` string with a `<` or inner whitespace is parsed as markup. Any other is a selector, so an invalid tag name such as `"a/b"` throws instead of rendering an empty `div`.
+- `render()` into an SVG or MathML target creates elements in its namespace. Set `namespaceURI` to override it.
+- A re-mounted element keeps the nodes of its static `children`, including content rendered into it since, instead of building them again.
+- Siblings removed by one `children` update receive `removed` in document order instead of in reverse.
+- An error thrown by a binding during a re-mount is always reported through `reportError`, never thrown by `render()`, and no longer keeps the elements after it from mounting.
+- Types: `this` in handlers and property functions is an `HTMLElement` instead of a `Node`, and a function may declare another element type, such as `this: HTMLInputElement`, `this: SVGElement`, or `this: MathMLElement`. The cast `this as SVGElement` no longer compiles: declare the type instead.
+
 ### Fixed
 
 - `Object.hasOwn(state, key)` and `state.hasOwnProperty(key)` in an effect re-run it when keys are added or removed.
 - Writing back an unchanged item (`state.items = state.items.filter(…)`) or function no longer re-runs effects, and a function in a signal list keeps its identity when the list changes, so `state.handlers.indexOf(fn)` finds it.
 - A method replaced with `Object.defineProperty()` or on the original object no longer reads as the old one.
 - A signal can be used as a context (`effect.call(state, …)`) instead of throwing.
+- A binding that returns a signal list or map as is (`children: () => state.items`, `style: () => state.style`) re-runs when its items change.
+- Functions of a config, `on`, or a map read from a signal get the element as `this`, as documented, instead of the signal.
+- Clearing a binding removes the attribute that its write added: no more empty `title`, `for`, `rel`, or `class` attributes, and no `IndexSizeError` for `maxLength` and `minLength`.
+- `value` and `selectedIndex` are applied after the other keys and `multiple` before them, so a `select` or `input` no longer loses or clamps its value because of the key order.
+- A binding whose key contains a dot (`attributes: { "a.b": fn, a: fn }`) is no longer released by a later key that matches the part before the dot.
+- `updated` no longer fires when a binding returns `NaN` again.
+- A `refresh` event that bubbles from a descendant no longer re-runs the bindings of its ancestors.
+- A `children` update removes dropped nodes before placing the others, so kept nodes and their focus stay put. A node that does move keeps its focus and state where the browser supports `moveBefore()`.
+- A `children` update no longer replaces a reordered child that got an attribute late and no longer drops an element for an equal one that Neux did not build.
+- A `children` update that the DOM rejects midway no longer leaves live bindings on removed elements, inserted ones without `mounted`, or nodes that a later `null` does not remove.
+- A `render()` call that throws removes the nodes it had appended and releases their bindings.
+- The `children` of a `template`, and anything rendered into one, go into its `content`.
+- A `use` selector accepts class names with characters such as `:` and `/` (`"div.md:flex.w-1/2"`).
+- Re-mounting an element no longer attaches the listeners of a static `use: element` child twice, fails on its shadow root, or drops the content of a static `DocumentFragment` child.
+- An element rendered without a target and discarded inside a wrapper has live bindings when it is shown later, and its children receive `removed`.
+- Elements in the closed shadow root of a custom element, and those rendered into a wrapper that was added with DOM APIs to a mounted parent, receive `removed` and release their bindings; the former also receive `mounted`.
+- A node that a `mounted` handler removes before its own turn is no longer mounted, and its bindings are released.
+- A `mounted` handler fired by a `render()` call inside an effect or a `children` function no longer subscribes it to the signals the handler reads, and the handler's writes re-run it.
 - `i18n()` treats a `null` `language`, `fallback`, or placeholder options (`[value, null]`) as omitted instead of throwing.
 - `Translator` accepts values typed as `Intl.NumberFormatOptions` or `Intl.DateTimeFormatOptions`.
+- `render.call(ctx, […])` and `render.bind(ctx)([…])` accept an array of configs; both now return `any` instead of `Node`.
 
 ## [0.19.0] - 2026-10-21
 
