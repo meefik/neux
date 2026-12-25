@@ -19,7 +19,7 @@
 - Function-based reactivity with direct DOM manipulation, no virtual DOM.
 - Built-in localization support for dynamic language adaptation.
 - Easy integration with CSS modules, Tailwind CSS, and other styling solutions.
-- Minimal bundle size (4 KB gzipped) with zero dependencies.
+- Minimal bundle size (about 4.5 KB gzipped) with zero dependencies.
 - Open source and available under the MIT license.
 
 ## For AI Agents
@@ -32,9 +32,7 @@ npx skills add meefik/neux
 
 ## Getting Started
 
-Getting started with Neux is quick and effortless. You can include `neux` directly in your project without any additional build steps. Alternatively, you can use the library with bundlers like Vite if needed.
-
-To install `neux` via npm, run:
+Neux works with or without a build step. To use it with a bundler such as Vite, install it from npm:
 
 ```sh
 npm install neux
@@ -61,7 +59,7 @@ To use Neux directly in the browser without npm, add the following to your HTML 
 </script>
 ```
 
-Take a look at the example below. It creates a button that displays a counter. Every time the button is clicked, the count is incremented and the displayed text is automatically updated via Neux's reactive state management.
+This example creates a button with a counter. Each click increments the count, and the text updates automatically:
 
 ```js
 import { render, signal } from "neux";
@@ -86,33 +84,14 @@ render(
 );
 ```
 
-The `render()` function accepts an optional second argument — a target element, `DocumentFragment`, or CSS selector string. When provided, the created element is appended to the target and a `mounted` lifecycle event is dispatched. Without a target, or when the selector matches nothing, nothing is appended and the returned node receives no `mounted` (its children do), so attach it yourself.
-
 ## Rendering Elements
 
-Neux provides a powerful way to declaratively define HTML elements using plain JavaScript objects. You can specify various properties such as tag name, attributes, styles, event listeners, children, and other native HTML properties. The `render()` function processes these definitions and creates the corresponding DOM elements.
+`render(config, target)` creates DOM nodes from plain JavaScript objects and appends them to the target: an element, a `DocumentFragment`, or a CSS selector. (A `template` receives them in its `content`.)
 
-Use the `render()` function to create one or more DOM nodes from a declarative definition. A config that is not a plain object, array, string, number, or `Node` (a class instance, `Date`, or function, for example) renders nothing: `render()` returns `null` and `children` skips it. A single config object returns a `Node`, while an array of configs returns `Node[]`. The function is generic — `render<T>()` can be used to type the returned element. Below is an overview of the most common parameters available for element configuration:
-
-- `tagName`: (String) Specifies the HTML tag name (e.g., "span", "button", "input"). Defaults to `div`.
-- `className`: (String, Array of Strings, or Function) Specifies the element's CSS classes, replacing any it already has, including those from a `use` selector such as `"div.card"`. Entries are split on whitespace; `null`, `undefined`, and booleans are skipped, so `cond && "active"` is safe. It can be a static array or a function that returns an array based on dynamic context. When provided as a function, `this` is bound to the element.
-- `classList`: (String, Array of Strings, or Function) An alias of `className`. Both set the same class list, so use only one of them.
-- `attributes`: (Object or Function) Maps attribute names to their corresponding values. Use a static object for fixed attributes or a function for dynamic assignment. Uses `setAttribute`/`removeAttribute` internally: values are converted to strings (`false` becomes `"false"`), and `null` or `undefined` removes the attribute. For boolean attributes such as `disabled` or `required`, set the element property instead (`disabled: false`). When provided as a function, `this` is bound to the element.
-- `style`: (Object or Function) Sets inline CSS styles via an object where keys are style property names in camelCase (`backgroundColor`) or kebab-case (`background-color`). This can also be defined as a function to handle dynamic styling. When provided as a function, `this` is bound to the element.
-- `dataset`: (Object or Function) Assigns custom data attributes (`data-*`) through a static mapping or a function that returns the mapping. Keys are camelCase, as in `element.dataset` (`userId` sets `data-user-id`); a kebab-case key such as `user-id` throws a `SyntaxError`. When provided as a function, `this` is bound to the element.
-- `children`: (String, Number, Node, Object, Array, or Function) Defines the inner content of the element. This can be a direct string, a single element definition or `Node`, an array of them (nested arrays are flattened), or a function that returns them for dynamic rendering. `null`, `undefined`, and booleans are skipped; strings and numbers render as text nodes (`0` is a value); a `DocumentFragment` contributes its child nodes. When provided as a function, `this` is bound to the element.
-- `on`: (Object) Adds event listeners to the element. Each key represents an event name (e.g., "click", "change") with its corresponding handler function. Handlers and lifecycle callbacks receive `this` bound to the element.
-- `use`: (String or Element) Specifies a tag selector string (e.g., "div#id1.cls1"), an HTML markup to parse, or an existing Element to reuse directly. Markup yields its first element; markup with no element, such as plain text or a comment, yields an empty `div`, ignoring `tagName`.
-
-Extra configuration for edge cases:
-
-- `shadowRootMode`: (String) Defines the mode of the element's [shadow DOM](https://developer.mozilla.org/docs/Web/API/Web_components/Using_shadow_DOM), determining its accessibility and encapsulation. Options include "open" (the shadow root is accessible via the element's shadowRoot property) and "closed" (the shadow root is hidden, preventing external access). A reactive `children` list does not compare shadow content, so give such elements a distinguishing attribute (see below).
-- `adoptedStyleSheets`: (Array) Specifies one or more [CSSStyleSheet](https://developer.mozilla.org/docs/Web/API/CSSStyleSheet) objects that can be associated with the element's shadow DOM. This enables the use of constructable stylesheets for efficient, reusable styling.
-- `namespaceURI`: (String) Specifies the XML namespace URI when [creating namespaced elements](https://developer.mozilla.org/docs/Web/API/Document/createElementNS), such as SVG or MathML. Usually, this property is not required because it is automatically determined by the tag name.
-
-You can also include any other properties specific to particular DOM elements such as `id`, `textContent`, `innerHTML`, etc. A function is bound reactively only as the value of a property itself (`textContent: () => …`) or of a key inside `attributes`, `style`, or `dataset`; a function nested inside another object value, such as `data: { label: () => … }`, is assigned as is.
-
-This flexible approach supports both static configurations and dynamic, reactive user interfaces.
+- One config returns a `Node`, and an array of configs returns `Node[]`. In TypeScript, `render<HTMLElement>(…)` types the result.
+- `null`, `undefined`, booleans, and unsupported values (a class instance, `Date`, or function) render nothing, and `render()` returns `null`.
+- Without a target, or when the selector matches nothing, the nodes stay detached: attach them yourself. The root then receives no `mounted` event, but its children do.
+- If a property function of the config throws on its first run, `render()` throws the error and leaves nothing in the target.
 
 ```js
 import { render } from "neux";
@@ -141,17 +120,89 @@ The `el` variable will contain an HTML element with the following markup:
 </ul>
 ```
 
-To attach an HTML element to the DOM, pass a target as the second argument to `render()`. The render layer sets up lifecycle event dispatching on the created elements. These events are emitted for each element in the DOM tree:
+### Element configuration
 
-List of lifecycle events:
+- `tagName`: The tag name, `"div"` by default.
+- `use`: A tag selector, HTML markup, or an existing element; takes precedence over `tagName`. See [Ways to create an element](#ways-to-create-an-element).
+- `className`: A class name or an array of them. They replace the classes the element already has, including those from `use`. Entries are split on whitespace; `null`, `undefined`, and booleans are skipped, so `cond && "active"` is safe.
+- `classList`: An alias of `className`. Both set the same class list, so use only one of them.
+- `style`: A map of inline styles, in camelCase (`backgroundColor`) or kebab-case (`background-color`). A value with `!important` is ignored, as in `element.style`: use a class, or `attributes: { style: "color: red !important" }` instead of `style`.
+- `attributes`: A map of HTML attributes. Values are converted to strings, so `disabled: false` still disables the element: set boolean attributes as element properties instead.
+- `dataset`: A map of `data-*` attributes with camelCase keys (`userId` sets `data-user-id`). A kebab-case key throws a `SyntaxError`.
+- `children`: A child or an array of them, which may be nested. A child is a config, a `Node`, a string, or a number; `null`, `undefined`, and booleans are skipped. A `DocumentFragment` contributes its child nodes, which empties it, so a function must not return the same one again.
+- `on`: A map of event handlers, including the [lifecycle events](#lifecycle-events).
+- `shadowRootMode`: `"open"` or `"closed"` attaches a [shadow root](https://developer.mozilla.org/docs/Web/API/Web_components/Using_shadow_DOM), and `children` render into it.
+- `adoptedStyleSheets`: An array of [CSSStyleSheet](https://developer.mozilla.org/docs/Web/API/CSSStyleSheet) objects for that shadow root.
+- `namespaceURI`: The [XML namespace](https://developer.mozilla.org/docs/Web/API/Document/createElementNS). Rarely needed, as SVG and MathML are detected from the tag name or inherited from the parent element or the target.
 
-- `mounted` fires when the element is appended to a parent — top-down (parent before children), the same order as `removed`, on both the initial mount and a re-mount. A previously removed element can be re-mounted: `mounted` fires again and its reactive bindings are rebuilt.
-- `updated` fires when an element property is updated to a different value; it does not fire for the first applied value, nor for a change from a cleared (`null` or `undefined`) binding. For `className`, the old and new values are arrays of the applied class names; for `children`, arrays of the child nodes in the DOM.
-- `removed` fires top-down when the element is removed from a parent, including children inside a shadow root, and releases its reactive bindings. Only removals made by Neux (a `children` re-render) fire it; removing an element with DOM APIs such as `el.remove()` does not.
+Any other key is an element property, such as `id`, `value`, `checked`, `disabled`, `textContent`, `innerHTML`, or a property of a custom element.
 
-Lifecycle events follow only the elements Neux inserts: through a `children` list or a `render()` target, together with everything already inside them. An element added with DOM APIs to a parent that is already mounted, such as a rendered element appended to a wrapper built with `document.createElement()` after the wrapper was inserted, never receives `mounted`. Removing the wrapper later, even through a `children` re-render, does not fire `removed` on that element, so its reactive bindings stay live. Build the wrapper with Neux too (`{ tagName: "section", children: [inner] }`), or render into it with `render(inner, wrapper)`.
+`value` and `selectedIndex` are applied after the other keys and `multiple` before them, so their position in the config does not matter. A later change to `max` or the options does not apply `value` again. Setting `value` also resets the text selection, so set `selectionStart` and `selectionEnd` in a `mounted` handler.
 
-Example of using lifecycle events:
+### Reactive properties
+
+Use a function to make a property reactive: it re-runs when the [signals](#reactive-signals) it reads change. This works for `className`, `style`, `attributes`, `dataset`, `children`, any element property, and each key inside `style`, `attributes`, and `dataset`. A function nested in another object value, such as `data: { label: () => … }`, is assigned as is.
+
+```js
+import { render, signal } from "neux";
+
+const state = signal({ count: 0, color: "green" });
+render(
+  {
+    tagName: "button",
+    disabled: () => state.count >= 10,
+    className: () => ["btn", state.count > 0 && "active"],
+    style: { color: () => state.color },
+    textContent: () => `Count: ${state.count}`,
+    on: { click: () => state.count++ },
+  },
+  document.body,
+);
+```
+
+- `this` is the element in property functions and event handlers (except in arrow functions). TypeScript sees it as an `HTMLElement`; declare another type when you need it, such as `HTMLInputElement`, `SVGElement`, or `MathMLElement`: `click(this: SVGElement) { … }`.
+- Returning `null` or `undefined` clears the property: it removes the attribute, style, or dataset entry, and restores the original value of an element property.
+- A property, `className`, or `children` that is `null` or `undefined` from the start is not written, so optional values can be passed straight through (`{ title: props.title }`). Pass `[]` to remove the classes or children that came with `use`.
+- A function may return a signal list or map as is, such as `children: () => state.items` or `style: () => state.style`: changing its items re-runs the function. If the items are element configs, make their changing fields functions too.
+- A function that throws on a re-run is reported through `reportError` and stops updating the element, so handle expected errors inside it.
+
+When functions read plain (non-signal) data, dispatch a `refresh` event to re-run them:
+
+```js
+// Re-run every function of the element
+el.dispatchEvent(new CustomEvent("refresh"));
+// Re-run only the given ones, such as "textContent" or "style.color"
+el.dispatchEvent(new CustomEvent("refresh", { detail: ["textContent"] }));
+```
+
+Static values are not applied again, and the children and parents of the element are not refreshed.
+
+### Lifecycle events
+
+- `mounted` fires when the element is inserted, on parents before their children. An element that was removed and is shown again receives it again: its reactive properties are rebuilt, and static ones are applied again, so `value: ""` clears what the user typed (use a function instead). Static `children` are kept. A function returned from the handler is called when the element is removed, after its `removed` handler. Use it to stop what the handler started. An `async` handler cannot return one.
+- `updated` fires when a reactive property gets a different value, but not for its first value, nor after a cleared one. `event.detail` is `{ property, oldValue, newValue }`, where `property` is a path such as `"textContent"` or `"style.color"`. The values are arrays of class names for `className`, and of child nodes for `children`.
+- `removed` fires when a `children` update removes the element, on parents before their children, and stops its reactive properties. It is always paired with `mounted`.
+
+```js
+import { render, effect, signal } from "neux";
+
+const state = signal({ title: "Hello" });
+render(
+  {
+    on: {
+      mounted() {
+        // The effect stops when the element is removed
+        return effect(() => {
+          document.title = state.title;
+        });
+      },
+    },
+  },
+  document.body,
+);
+```
+
+Only insertions and removals made by Neux count. Removing an element with `el.remove()` fires nothing, leaves its reactive properties live, and does not call the function returned from `mounted`. An element appended with DOM APIs to a parent that is already mounted never receives these events either: render into the parent with `render(config, parent)` instead.
 
 ```js
 import { render, signal } from "neux";
@@ -191,7 +242,11 @@ render(
 );
 ```
 
-The `use` property lets you create elements in several ways — from a tag selector string, raw HTML markup, or an existing Element. For example, you can include any SVG icon as raw HTML and change its styles via the `className`, `style`, or `attributes` properties (raw import works with Vite):
+### Ways to create an element
+
+Besides `tagName`, the `use` property creates an element from HTML markup, a tag selector, or an existing element.
+
+**HTML markup** is any string with a `<` or inner whitespace, and its first element is used. For example, you can include an SVG icon and change its styles:
 
 ```js
 import { render } from "neux";
@@ -226,7 +281,9 @@ HTML output:
 </svg>
 ```
 
-You can also use a tag selector string (similar to CSS selectors) to create an element with id and class names:
+Markup without an element, such as plain text, renders an empty `div`. It is parsed as HTML, so a lone `"<circle/>"` does not become an SVG element: use `tagName: "circle"` instead.
+
+**A tag selector** sets the tag, id, and classes. In it, `.` and `#` always start a new class or id, so set a class such as `p-1.5` with `className`:
 
 ```js
 import { render } from "neux";
@@ -245,88 +302,20 @@ HTML output:
 <button id="my-btn" class="btn primary">Click Me</button>
 ```
 
-Or pass an existing Element directly:
+**An existing element** is used as is. Render it only once, or its event listeners and reactive properties are attached twice:
 
 ```js
 import { render } from "neux";
 
-const p = render({
-  use: document.createElement("p"),
-  textContent: "Hello",
+render({
+  use: document.querySelector("#app"),
+  className: "ready",
 });
-
-console.log(p.outerHTML);
 ```
-
-HTML output:
-
-```html
-<p>Hello</p>
-```
-
-Render a given Element only once: passing the same Element to `render()` again attaches its event listeners and reactive bindings a second time.
-
-Passing an array of configs to `render()` returns multiple nodes as a plain `Node[]`:
-
-```js
-import { render } from "neux";
-
-const nodes = render([
-  { tagName: "span", textContent: "Item 1" },
-  { tagName: "span", textContent: "Item 2" },
-  { tagName: "span", textContent: "Item 3" },
-]);
-
-console.dir(nodes);
-```
-
-You probably want to change the element properties dynamically. Neux allows you to use functions for most of the element parameters. These functions are reactive and will be re-evaluated automatically when the reactive signals they depend on change.
-
-See the example below:
-
-```js
-import { render, signal } from "neux";
-
-const list = signal([{ text: "Item 1" }, { text: "Item 2" }]);
-render(
-  {
-    tagName: "ul",
-    children() {
-      return list.map((item) => {
-        return {
-          tagName: "li",
-          textContent: () => item.text,
-        };
-      });
-    },
-  },
-  document.body,
-);
-
-// Add a new item to the list
-list.push({ text: "Item 3" });
-// Update the text of the first item
-list[0].text = "Updated Item 1";
-```
-
-In this example, the `children` parameter is defined as a function that returns an array of list items. When the signal changes, only the affected functions are re-evaluated: adding an item re-runs `children`, which inserts just the new element, and changing an item's text re-runs only its `textContent`. See [Reactive Signals](#reactive-signals) for details.
-
-When the functions read plain (non-signal) data, dispatch a custom `refresh` event to re-run them on an element:
-
-```js
-// Re-run every function of the element
-el.dispatchEvent(new CustomEvent("refresh"));
-// Re-run only the given ones
-el.dispatchEvent(new CustomEvent("refresh", { detail: ["textContent"] }));
-```
-
-The optional `detail` is a property path or a list of them, such as `"textContent"` or `"style.color"` (when `color` is a function in a `style` object; for a `style` function, use `"style"`). Static values are not re-applied, and the event does not reach child elements: refreshing `children` re-creates the list and replaces only the elements that changed.
 
 ## Reactive Signals
 
-Signals in Neux are reactive proxies for objects. They track changes automatically and update any linked views or computed fields. Use signals to create reactive state, derived values, and listeners for side effects or debugging. Nested plain objects and arrays (created with `{}`, `[]`, or `new Object()`) are tracked automatically. Other values, such as class instances, `Map`, `Set`, `Date`, and objects with a null prototype (`Object.create(null)`), are returned as is and are not reactive: replace them instead of mutating them.
-
-For example:
+A signal is a reactive proxy of a plain object or array. It tracks what each effect and reactive property reads, and re-runs them when that changes.
 
 ```js
 import { signal } from "neux";
@@ -355,15 +344,13 @@ delete state.double;
 
 A computed getter is re-evaluated on every read, so an effect that reads it re-runs whenever a property the getter reads changes.
 
-**Note**
+- Nested plain objects and arrays are reactive too. Class instances, `Map`, `Set`, `Date`, and objects with a null prototype are returned as is and are not reactive: replace them instead of mutating them. Do not pass a class instance to `signal()` itself.
+- Change the properties of a signal rather than reassigning the variable that holds it, as existing bindings keep using the old one.
+- An object read from a signal is a proxy, not the original, so `state.items.includes(original)` is `false`. Compare a field such as `id`, or use an item read from the signal. Likewise, a method reads as a bound copy, not as the original function.
+- Keep `Object.freeze()` data outside the signal: reading a nested object, array, or method of a frozen object throws a `TypeError`.
+- Assign properties normally: `Object.defineProperty()` does not re-run effects.
 
-- Replacing the entire signal object breaks all existing bindings.
-- Only properties accessed during the synchronous execution of a computed or effect function are tracked. Reads after an `await` are not tracked.
-- A method stored in a signal reads as a bound copy: `state.fn === fn` is `false`, though `state.fn === state.fn` is `true`. A class or built-in constructor (such as `Map`, or `state.list.constructor`) is returned as is.
-- Reading a read-only, non-configurable property that holds a nested object, array, or method throws a `TypeError`. This happens with `Object.freeze()` data, such as `signal(Object.freeze({ cfg: {} })).cfg`, but not with primitives or sealed objects. Keep frozen data outside the signal, or leave it unfrozen.
-- Defining a property with `Object.defineProperty()` (or `Reflect.defineProperty()`) on a signal does not re-run effects. Assign the property instead.
-
-Here is an example of reactivity with nested objects:
+### Rendering lists
 
 ```js
 import { signal, render } from "neux";
@@ -406,7 +393,15 @@ list.splice(1, 1, { id: 4, text: "Item 4" });
 list[0].text = "Item 1 was changed";
 ```
 
-You can even use asynchronous functions to fetch data or perform other asynchronous operations before rendering the element properties:
+A `children` function re-runs when the list changes, but only the DOM nodes that differ are replaced. A new child that equals an existing one (same tag, attributes, and children) is dropped, and the existing one is kept **with its old functions and event handlers**. Therefore:
+
+- **Give each child a unique attribute**, such as `dataset: { id: item.id }`. Without it, after removing the first of two identical rows with a "Delete" button, the remaining button may still act on the removed item.
+- **Use functions for properties** such as `checked` or `value` (`checked: () => item.done`). They are not compared, so a plain value is ignored when the existing child is kept.
+- Shadow roots and the `content` of a `template` are not compared either, so children that differ only there need a unique attribute too.
+
+### Async functions
+
+A reactive function may be asynchronous, for example to fetch data. Only its latest result is applied, and a rejected promise is reported through `reportError`:
 
 ```js
 import { signal, render } from "neux";
@@ -480,32 +475,11 @@ const App = () => {
 render(App(), document.body);
 ```
 
-You may encounter a problem when trying to replace an array item with a new object that contains the same values. Neux compares rendered values to detect DOM changes. In this case, the element won't be replaced, even if the object in the state is replaced. To solve this problem, add a unique identifier to each array item and use it as a data attribute key for each element.
+Only signals read before the first `await` are tracked. A signal list that an async function returns as is does not track its items: copy it (`[...state.items]`) before the first `await`.
 
-The comparison covers attributes and children, not element properties such as `checked` or `value`. A plain value inside a `children` function (`checked: state.on`) is set only on a new element, and an equal existing element is kept with its old value. Bind such a property with a function (`checked: () => state.on`) so the element updates itself.
+### Effects
 
-Shadow DOM content is not compared either: only the light DOM counts. Elements with a `shadowRootMode` that differ only inside their shadow roots look equal, so an existing one is kept, showing its old shadow content. Give each one a distinguishing attribute (`dataset: { id: item.id }`): a reactive binding does not help here, as the kept element's bindings still read the item it was built from.
-
-The same applies to event handlers. A re-rendered child that looks identical to an existing one reuses that existing element, together with its old handlers and the values they captured. For example, after removing the first of two identical `Delete` buttons, the remaining button still acts on the removed item:
-
-```js
-render(
-  {
-    children: () =>
-      list.map((item) => ({
-        tagName: "button",
-        textContent: "Delete",
-        // A unique attribute tells the buttons apart; without it, the
-        // remaining button would keep the handler of the removed item
-        dataset: { id: item.id },
-        on: { click: () => remove(item) },
-      })),
-  },
-  document.body,
-);
-```
-
-The `effect()` function creates a reactive effect that computes a derived value and triggers a side effect:
+Use `effect()` to react to changes outside the DOM, such as for logging or saving data:
 
 ```js
 import { signal, effect } from "neux";
@@ -524,7 +498,18 @@ state.count++;
 setTimeout(() => dispose(), 0);
 ```
 
-The effect function tracks the reactive properties read during each run, starting with the initial one, and re-runs the callback whenever any of them change. Dependencies are collected again on every run, so a branch that is no longer taken stops triggering it. Re-runs are batched: an effect runs once per tick (`setTimeout`), however many of its properties changed in the meantime. An effect is not re-run by its own writes made in its getter, so calling `list.push()` or `state.count++` there does not loop. Writes made in the optional `effect()` setter callback are not exempt, and re-run the effect if the getter reads them.
+The callback runs immediately, then again whenever a property it read changes. It runs at most once per tick (`setTimeout`), however many properties changed, and what it reads is tracked anew on every run.
+
+An optional second callback receives the result, or the resolved value of a returned promise. What it reads is not tracked:
+
+```js
+effect(
+  () => state.count,
+  (count) => console.log(count),
+);
+```
+
+An effect is not re-run by its own writes in the first callback, so `state.count++` there does not loop. Writes in the second callback do re-run it.
 
 To ignore reactive reads inside an effect, use `untrack()`:
 
@@ -546,15 +531,22 @@ state.count++;
 state.label = "Total";
 ```
 
-If a getter throws on the first run, the error is thrown to the caller and the effect is not created. If it throws while re-running, the effect is unsubscribed and the error is reported through `reportError` (or `console.error` where it is unavailable), so it reaches `window.onerror`. An error thrown by the optional setter, or a rejected promise returned by the getter, is reported the same way and does not stop the effect.
+If the first callback throws on its first run, the error is thrown to the caller. If it throws later, the error is reported through `reportError` (or `console.error` where it is unavailable) and the effect stops. An error in the second callback or a rejected promise is only reported.
 
-The `effect()` function returns a `dispose()` function that clears all reactivity subscriptions, stopping further tracking and updates.
+A re-run of an effect does not dispose the effects created inside it. Dispose them yourself, or the copies pile up:
+
+```js
+let inner;
+effect(() => {
+  inner?.();
+  console.log(state.label);
+  inner = effect(() => console.log(state.count));
+});
+```
 
 ## Internationalization
 
-Internationalization is used to display the application interface in different languages. You can use localized number and date formatting with [Intl.NumberFormat](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Intl/NumberFormat) and [Intl.DateTimeFormat](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Intl/DateTimeFormat).
-
-Usage example:
+`i18n()` returns a function that translates keys and formats numbers and dates with [Intl.NumberFormat](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Intl/NumberFormat) and [Intl.DateTimeFormat](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Intl/DateTimeFormat):
 
 ```js
 import { i18n } from "neux";
@@ -577,8 +569,8 @@ const t = i18n(
     },
   },
   {
-    language: navigator.language,
-    fallback: "en",
+    language: "en", // the browser language by default
+    fallback: "en", // "en" by default
   },
 );
 
@@ -611,15 +603,21 @@ console.log(dateMsg); // date: Wednesday, January 15, 2025
 
 const msgRu = t("say.hello", { name: "Мир" }, "ru");
 console.log(msgRu); // Привет Мир!
+
+// Without a key, a number or date is formatted directly
+console.log(t(0.25, { style: "percent" })); // 25%
 ```
 
-A missing key, or a key that names a nested group such as `say` in `say.hello`, returns the key itself and is reported once per locale through `reportError` (or `console.error` where it is unavailable), so a gap in the translations shows up during development. Numbers and dates follow the language the result comes from: a language with translations formats with its own code, while a language that has no entry, or a key found only in the fallback, formats with the fallback language (`t(1234.5, "fr")` formats as `en` when there is no `fr` locale). A regional language code such as `ru-RU` uses the `ru` translations when it has no entry of its own, and the full code is kept for number and date formatting.
+To switch the language at runtime, keep it in a signal and pass it from a reactive function: `textContent: () => t("say.hello", { name }, state.lang)`.
+
+- A language code matches the nearest locale, ignoring case and `_` or `-`: `ru-RU` uses `ru`. A key missing there is looked up only in the fallback, so keep a regional locale such as `en-GB` complete.
+- A key found nowhere, or one that names a group such as `say`, is returned as is and reported once per locale through `reportError`.
+- Numbers and dates follow the locale the text comes from. Only the language, script, and region of a code are used, so pass `numberingSystem: "latn"` as an option instead of `ar-u-nu-latn`.
+- Language codes are read once. To load a language on demand, list it from the start (`de: {}`) and assign its translations to the same object later (`locales.de = …`).
 
 ## Custom Context
 
-By default, Neux uses a global context for the `signal()`, `effect()`, `untrack()`, and `render()` functions. However, there are scenarios where you might need to use a custom context for signals and rendering. This allows you to separate multiple states, ensuring that reactivity works only within the same context. You can create an object and bind it to these functions.
-
-Here's an example of how to use a custom context:
+All signals share one global context by default. To isolate the state of a plugin or a web component, bind the functions to an object of your own:
 
 ```js
 import { signal, render } from "neux";
@@ -643,19 +641,11 @@ r(
 state.count++;
 ```
 
-In this example:
-
-- A custom context object is created.
-- The `signal` function is bound to the custom context using `signal.bind(ctx)`.
-- The `render` function is also bound to the same custom context using `render.bind(ctx)`. These bound functions use the custom context as their `this` value.
-
-An effect tracks only signals of its own context, so bind `effect()` and `untrack()` to the same context when you use them directly.
-
-This approach ensures that the reactivity and rendering logic are scoped to the custom context, providing better modularity and separation of concerns in your application or within Web Components.
+Effects and reactive properties track only signals of their own context, so bind `effect()` and `untrack()` to the same object when you use them. Inside a signal's method, call `effect()` as is: `effect.call(this, …)` would not track the signal.
 
 ## Simple Routing
 
-Neux lets you implement routing simply with reactive state. By tracking the URL hash, you can switch between views dynamically. The following example demonstrates a basic routing setup.
+Keep the current path in a signal to switch between views. This example uses the URL hash:
 
 ```js
 import { signal, render } from "neux";
@@ -712,18 +702,9 @@ window.addEventListener("hashchange", () => {
 });
 ```
 
-In this setup:
-
-- The reactive state holds the current path.
-- Navigation links update the URL hash, which triggers a state change.
-- The main content area dynamically renders the corresponding view.
-- If the route is not found, a default "Not Found" view is displayed.
-
 ## Building with Vite
 
-You can use Neux with the [Vite](https://vitejs.dev) bundler.
-
-How to set up Vite:
+To use Neux with the [Vite](https://vite.dev) bundler:
 
 **1.** Create a new Vite project:
 
@@ -758,9 +739,7 @@ npm run dev
 
 ## Using with Tailwind CSS
 
-It also works well with [Tailwind CSS](https://tailwindcss.com). After [installing Tailwind CSS](https://tailwindcss.com/docs/installation/using-vite) in your project, you can use CSS classes in the `className` field as `String` or `Array`.
-
-Setup steps:
+Use [Tailwind CSS](https://tailwindcss.com) classes in `className`. To [set it up with Vite](https://tailwindcss.com/docs/installation/using-vite):
 
 **1.** Install the required modules:
 
@@ -803,9 +782,7 @@ render(
 
 ## Using with daisyUI
 
-To simplify styles, you can use [daisyUI](https://daisyui.com). This is a popular component library for [Tailwind CSS](https://tailwindcss.com).
-
-Setup steps:
+[daisyUI](https://daisyui.com) is a component library for Tailwind CSS. After setting up Tailwind CSS as above:
 
 **1.** Install the required module:
 
@@ -816,6 +793,7 @@ npm install --save-dev daisyui
 **2.** Update the `src/style.css` file with:
 
 ```css
+@import "tailwindcss";
 @plugin "daisyui";
 ```
 
@@ -850,7 +828,7 @@ render(
       {
         tagName: "input",
         type: "number",
-        className: ["input", "input-bordered", "w-full"],
+        className: ["input", "w-full"],
         attributes: { min: 0, max: 100 },
         value: () => state.count,
         on: {
@@ -878,9 +856,7 @@ render(
 
 ## Using with Web Components
 
-You can use Neux along with any [Web Components](https://developer.mozilla.org/docs/Web/API/Web_Components). Many component libraries can be [found here](https://open-wc.org/guides/community/component-libraries/).
-
-Let's look at an example with the [WebAwesome](https://webawesome.com) library:
+Neux works with any [Web Components](https://developer.mozilla.org/docs/Web/API/Web_Components), such as those of [these libraries](https://open-wc.org/guides/community/component-libraries/). Here is an example with [WebAwesome](https://webawesome.com):
 
 **1.** Install the required module:
 
@@ -984,9 +960,7 @@ render(LoginForm(), "#app");
 
 ## Creating your own Web Component
 
-You can create your own components using [one of the libraries](https://open-wc.org/guides/community/base-libraries/). However, you can also use Neux to create your own Web Components.
-
-Here is an example of a custom web component:
+You can also build a web component with Neux, without a [base library](https://open-wc.org/guides/community/base-libraries/):
 
 ```js
 import { signal, render } from "neux";
@@ -1043,7 +1017,7 @@ class Counter extends HTMLElement {
 customElements.define("ne-counter", Counter);
 ```
 
-When `tagName` (or a `use` selector) names a registered custom element, `render()` creates it by calling its constructor directly, so the constructor runs before any config properties, attributes, or children are applied. Do not rely on them inside the constructor.
+The constructor runs before `render()` applies the properties, attributes, and children of the config, so do not rely on them there.
 
 Use this custom element:
 
@@ -1068,7 +1042,7 @@ render(
 
 ## Code Example
 
-This example shows how to build a simple app (a To-Do List):
+A simple to-do list:
 
 ```js
 import { signal, render, i18n } from "neux";
@@ -1099,9 +1073,9 @@ const TaskInput = (list) => {
     autofocus: true,
     on: {
       keyup(e) {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          list.push(createTask(e.target.value));
+        const text = e.target.value.trim();
+        if (e.key === "Enter" && text) {
+          list.push(createTask(text));
           e.target.value = "";
         }
       },
@@ -1111,6 +1085,7 @@ const TaskInput = (list) => {
 
 const MarkAll = (list) => {
   return {
+    tagName: "label",
     children: [
       {
         tagName: "input",
@@ -1124,10 +1099,7 @@ const MarkAll = (list) => {
           },
         },
       },
-      {
-        tagName: "label",
-        textContent: t("markAll"),
-      },
+      t("markAll"),
     ],
   };
 };

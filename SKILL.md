@@ -5,9 +5,7 @@ description: Keeps real DOM in sync with reactive signals through plain config o
 
 # Neux — Developer Skill
 
-Neux keeps the real DOM **in sync** with reactive signal state through plain config objects. Follow the steps to create, mount, and sync UI correctly.
-
----
+Neux keeps the real DOM **in sync** with reactive signal state through plain config objects, with no JSX, compiler, or virtual DOM. Follow the steps to create, mount, and sync UI correctly.
 
 ## Process
 
@@ -18,10 +16,10 @@ npm install neux
 ```
 
 ```js
-import { render, signal, effect, untrack, i18n } from "neux";
+import { signal, effect, untrack, render, i18n } from "neux";
 ```
 
-**Done when:** `neux` is installed and required exports are imported.
+Without a bundler, import from `https://esm.sh/neux`, or load `https://unpkg.com/neux` with a `<script>` and use `window.neux`.
 
 ### 1. Create reactive state with signal
 
@@ -29,11 +27,11 @@ import { render, signal, effect, untrack, i18n } from "neux";
 const state = signal({
   count: 0,
   items: [{ id: 1, text: "First", done: false }],
-  // computed — re-evaluated on every read, tracked through the fields it reads
+  // computed: re-evaluated on every read, tracked through the fields it reads
   get activeCount() {
     return this.items.filter((i) => !i.done).length;
   },
-  // method — bound to the proxy so `this` works
+  // method: bound to the signal, so `this` always works
   toggle(id) {
     const item = this.items.find((i) => i.id === id);
     if (item) item.done = !item.done;
@@ -41,30 +39,23 @@ const state = signal({
 });
 ```
 
-- A **signal** is a reactive `Proxy` wrapping an object or array. Property reads inside an active effect are tracked; writes schedule a batched re-run per tick: each effect that read a changed property runs once, however many of its properties changed.
-- Nested plain objects and arrays (`{}`, `[]`) wrap automatically. Class instances, `Map`, `Set`, `Date`, and null-prototype objects (`Object.create(null)`) do not: they are returned as is and are not reactive, so replace them instead of mutating them.
-- A method stored in a signal reads as a bound copy: `state.fn === fn` is `false`, though `state.fn === state.fn` is `true`. A class or built-in constructor (such as `Map`, or `state.list.constructor`) is returned as is.
-- Reading a read-only, non-configurable property that holds a nested object, array, or method throws a `TypeError`. This happens with `Object.freeze()` data, such as `signal(Object.freeze({ cfg: {} })).cfg`, but not with primitives or sealed objects. Keep frozen data outside the signal, or leave it unfrozen.
-- Defining a property with `Object.defineProperty()` (or `Reflect.defineProperty()`) on a signal does not re-run effects. Assign the property instead.
-- Methods bind automatically; access `this.foo` inside them to read reactive fields.
-- Getters become computed derived values that keep their callers in sync.
-- Replacing a nested property (`state.items = []`) keeps everything in sync — the new value is auto-wrapped reactively, and effects track the replacement on next run.
-- Transitive tracking through getters and methods — reading a computed getter or calling a method inside an effect subscribes to both the outer access **and** any underlying `this` fields it reads. For example, `state.double` where the getter reads `this.count` stays in sync with changes to `double` **and** `count`, just as if you had read `state.count` directly.
+- A **signal** is a `Proxy` of a plain object or array. Reads inside a running effect or binding are tracked, also through getters and methods. Writes schedule one batched re-run per tick (`setTimeout`), however many properties changed.
+- Nested plain objects and arrays are reactive too, including ones assigned later (`state.items = []`). Class instances, `Map`, `Set`, `Date`, and null-prototype objects are returned as is and are not reactive: replace them instead of mutating them. Do not pass a class instance to `signal()` itself.
+- An item read from a signal is a proxy, not the original: `state.items.includes(original)` is `false`. Compare a field such as `id`, or an item read from the signal (`state.selected === state.items[0]` works). Likewise, a method reads as a bound copy, not as the original function.
+- Keep `Object.freeze()` data outside the signal: reading a nested object, array, or method of a frozen object throws a `TypeError`.
+- Assign properties; `Object.defineProperty()` does not re-run effects.
 
-**Done when:** state shape matches the UI requirements, mutations are expressed as methods, and derived values as computed getters on the signal.
+**Done when:** state shape matches the UI requirements, mutations are methods, and derived values are getters.
 
 ### 2. Define components
 
-Components follow plain function convention — return a **config** from any function.
+A component is a plain function that returns a **config**. Call `signal()` inside it to give each instance its own state:
 
 ```js
-function Input({ name, type, placeholder, value, onChange }) {
+function Input({ onChange, ...props }) {
   return {
     tagName: "input",
-    type,
-    name,
-    value,
-    placeholder,
+    ...props,
     on: {
       change() {
         onChange(this.value.trim());
@@ -73,33 +64,16 @@ function Input({ name, type, placeholder, value, onChange }) {
   };
 }
 
-function Submit({ label }) {
-  return {
-    tagName: "button",
-    type: "submit",
-    textContent: label,
-  };
-}
-```
-
-For stateful components, call `signal()` inside the component body so each instance gets isolated state in sync with its own subtree:
-
-```js
 function Form({ onSubmit }) {
   const state = signal({
     login: "",
-    password: "",
     get isEmpty() {
-      return !this.login || !this.password;
+      return !this.login;
     },
   });
   return {
     tagName: "form",
-    style: {
-      display: "flex",
-      flexDirection: "column",
-      border: () => `2px solid ${state.isEmpty ? "red" : "green"}`,
-    },
+    style: { border: () => `2px solid ${state.isEmpty ? "red" : "green"}` },
     children: [
       Input({
         name: "login",
@@ -108,39 +82,148 @@ function Form({ onSubmit }) {
         value: () => state.login,
         onChange: (v) => (state.login = v),
       }),
-      Input({
-        name: "password",
-        type: "password",
-        placeholder: "Your password",
-        value: () => state.password,
-        onChange: (v) => (state.password = v),
-      }),
-      Submit({ label: "Login" }),
+      { tagName: "button", type: "submit", textContent: "Login" },
     ],
     on: {
       submit(e) {
         e.preventDefault();
-        const fd = new FormData(e.target);
-        onSubmit(Object.fromEntries(fd));
+        onSubmit(Object.fromEntries(new FormData(this)));
       },
     },
   };
 }
 ```
 
-**Done when:** every reusable UI unit is a component function with isolated state where needed.
+**Done when:** every reusable UI unit is a component function, with its own state where needed.
 
 ### 3. Mount with render
 
 ```js
-render(App(), document.body);
-// or with a selector
-render(App(), "#app");
+render(App(), document.body); // or a selector: render(App(), "#app")
 ```
 
-`render(config, target)` creates real DOM nodes from the config tree and appends them to `target`. A config that is not a plain object, array, string, number, or `Node` (a class instance, `Date`, or function) renders nothing; `render()` returns `null` for it, and `children` skips it. A single config object returns a `Node`; passing an array of configs returns `Node[]`. Omit `target` to get detached nodes you can attach later; a selector that matches nothing behaves the same. A detached root receives no `mounted` (its children do). The function is generic — `render<T>()` returns `T`, so you can type the result as `render<HTMLElement>(...)`.
+`render(config, target)` creates DOM nodes, appends them to `target` (an element, `DocumentFragment`, or selector), and returns them:
 
-On mount (append to parent), Neux dispatches a `mounted` custom event on every created element — top-down (parent before children), the same order as `removed`, on both the initial mount and a re-mount:
+- One config returns a `Node` (typed with `render<HTMLElement>(…)`), an array returns `Node[]`. `null`, `undefined`, booleans, and unsupported values (a class instance, `Date`, or function) render nothing and return `null`.
+- Without a target, or when the selector matches nothing, the nodes stay detached and the root gets no `mounted` event (its children do).
+- An error thrown by a binding of the config on its first run is thrown by `render()`, and nothing stays in the target. One inside the result of a `children` function is reported instead (see step 4).
+
+**Done when:** `render()` returns without error and the target contains the expected nodes.
+
+### 4. Bind reactive properties in configs
+
+A function value is a **binding**: it re-runs when the signals it reads change. Any other value is set once. In bindings and event handlers, `this` is the element (use `function` or method syntax, not an arrow).
+
+```js
+render(
+  {
+    tagName: "p",
+    style: { color: "red" }, // static
+    dataset: { count: () => state.count }, // bound map entry
+    textContent: () => `Count: ${state.count}`,
+    className: () => ["counter", state.count > 0 && "active"],
+  },
+  document.body,
+);
+```
+
+| Key                       | Value                                                                                                                                                                                                                                  |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tagName`                 | Tag name, `"div"` by default.                                                                                                                                                                                                          |
+| `use`                     | [Selector, HTML markup, or an existing element](#the-use-key); overrides `tagName`.                                                                                                                                                    |
+| `className` / `classList` | Aliases, so set only one. A class name or an array of them; replaces the classes the element has, including those from `use`. Entries are split on whitespace; `null`, `undefined`, and booleans are skipped.                          |
+| `style`                   | Map of styles in camelCase or kebab-case. `!important` is ignored: use a class or `attributes: { style: "color: red !important" }` instead.                                                                                            |
+| `attributes`              | Map of attributes that are not properties (`aria-label`). Values become strings, so `disabled: false` still disables: set `disabled` as an element property.                                                                           |
+| `dataset`                 | Map of `data-*` attributes with camelCase keys (`userId` → `data-user-id`); a kebab-case key throws.                                                                                                                                   |
+| `children`                | A child or a (nested) list: configs, nodes, strings, and numbers; `null`, `undefined`, and booleans are skipped. A `DocumentFragment` is emptied, so do not return the same one twice. Children of a `template` go into its `content`. |
+| `on`                      | Map of event handlers, including the [lifecycle events](#7-use-lifecycle-events).                                                                                                                                                      |
+| `shadowRootMode`          | `"open"` or `"closed"`: attaches a shadow root, and `children` render into it.                                                                                                                                                         |
+| `adoptedStyleSheets`      | `CSSStyleSheet[]` for that shadow root.                                                                                                                                                                                                |
+| `namespaceURI`            | Rarely needed: SVG and MathML are detected from the tag or inherited from the parent or target.                                                                                                                                        |
+| any other key             | Element property: `value`, `checked`, `disabled`, `textContent`, `htmlFor`, or one of a custom element. A function nested in an object value (`data: { label: () => … }`) is assigned as is, not bound.                                |
+
+`className`, `children`, `style`, `attributes`, `dataset`, each entry of those three maps, and any element property accept a binding.
+
+- **Clearing:** `null` or `undefined` removes the attribute, style, or `data-*` entry, and restores the original value of an element property. A property, `className`, or `children` that is nullish from the start is not written, so what `use` brought stays (pass `[]` to remove its classes or children).
+- **Order:** `value` and `selectedIndex` are applied after the other keys, and `multiple` before them, so their place in the config does not matter.
+- **Errors:** a binding that throws on a re-run is reported through `reportError` and stops updating for good; handle expected errors inside it.
+- **Async:** a binding may return a `Promise`; only the latest result is applied, and a rejection is reported without stopping the binding. Only reads before the first `await` are tracked, and a signal list returned as is does not track its items: copy it (`[...state.items]`) before the first `await`.
+
+```js
+const posts = signal({ page: 1 });
+render(
+  {
+    children: async () => {
+      const res = await fetch(
+        `https://jsonplaceholder.typicode.com/posts/${posts.page}`,
+      );
+      const post = await res.json();
+      return [{ tagName: "h3", textContent: post.title }];
+    },
+  },
+  document.body,
+);
+```
+
+**Done when:** all dynamic properties are functions and static values are set directly.
+
+### 5. Render lists reactively
+
+```js
+render(
+  {
+    tagName: "ul",
+    children: () =>
+      state.items.map((item) => ({
+        tagName: "li",
+        // identity: tells equal-looking items apart
+        dataset: { id: item.id },
+        // bound on its own, so a new text does not re-run `children`
+        textContent: () => item.text,
+      })),
+  },
+  document.body,
+);
+```
+
+A `children` binding re-runs when the list changes, but only DOM nodes that differ are replaced. A new child that equals an existing one (`isEqualNode`: tag, attributes, and light DOM children) is dropped, and **the existing one is kept with its old bindings and handlers**. Therefore:
+
+- Give every child a distinguishing attribute (`id`, `data-id`), static or bound. Without it, removing the first of two identical rows can leave its handlers on the remaining one.
+- Bind properties such as `checked` or `value` (`checked: () => item.done`). They are not compared, so a plain `checked: item.done` is ignored when the old child is kept.
+- Shadow roots and `template` content are not compared either: children that differ only there need the attribute too.
+- A `Node` you return, such as a cached component, follows the same rule: if an equal child is there, that one stays and yours is not shown.
+- A binding may return a signal list or map as is (`children: () => state.items`), and changing its items re-runs it. A field of a config in that list needs a function of its own.
+
+**Done when:** the list is correct after push, splice, and item changes, and every child has a distinguishing attribute.
+
+### 6. Handle side effects with effect
+
+For logging, persistence, analytics, and other non-UI reactions:
+
+```js
+const dispose = effect(
+  () => state.count, // getter: its reads are tracked
+  (count) => console.log(count), // optional setter: gets the result, not tracked
+);
+dispose(); // stop it when it is no longer needed
+
+effect(() => {
+  // re-runs on `count` only
+  console.log(
+    state.count,
+    untrack(() => state.items.length),
+  );
+});
+```
+
+- The getter runs immediately, and its reads are tracked anew on every run. A returned `Promise` passes its resolved value to the setter, unless the effect re-ran or was disposed meanwhile.
+- An effect is not re-run by writes made in its own getter (also inside `untrack()`), but it is by writes made in its setter.
+- An error of the first getter run is thrown to the caller. A later one is reported through `reportError` (or `console.error`) and stops the effect for good. A rejected promise or an error in the setter is only reported.
+- An effect created inside another one is not disposed when the outer one re-runs: dispose it there first, or copies pile up.
+
+**Done when:** every effect has an owner that disposes it, usually by returning it from a `mounted` handler.
+
+### 7. Use lifecycle events
 
 ```js
 render(
@@ -148,8 +231,9 @@ render(
     tagName: "input",
     on: {
       mounted() {
-        // already attached to the target when `mounted` fires
-        this.focus();
+        this.focus(); // already in the target
+        // a returned function runs on removal: here it stops the effect
+        return effect(() => console.log(state.count));
       },
     },
   },
@@ -157,197 +241,13 @@ render(
 );
 ```
 
-**Done when:** `render()` returns without error and the target contains expected child nodes.
+- `mounted` — the element was inserted, parents before children. An element that is removed and shown again gets it again, with its bindings rebuilt and static properties applied again (`value: ""` clears the typed text, so bind it); its static `children` are kept. A function returned from the handler (not from an `async` one) is called when the element is removed, after `removed`.
+- `removed` — a `children` update removed the element, parents before children; its bindings are released. It is always paired with `mounted`.
+- `updated` — a bound property got a different value (not on its first value, nor after a cleared one). `event.detail` is `{ property, oldValue, newValue }`, where `property` is a path such as `"textContent"` or `"style.color"`; the values are arrays of class names for `className` and of nodes for `children`.
 
-### 4. Bind reactive properties in configs
+Only insertions and removals made by Neux count: `el.remove()` fires nothing and leaves the bindings live. Nor does an element appended with DOM APIs to an already mounted parent get `mounted`; use `render(config, parent)` instead.
 
-- A **config** is a plain-object descriptor (`ElementConfig`) that tells `render()` which element to create, what properties to bind, and how children stay in sync.
-- Any property on a config that isn't a known key (`tagName`, `className`, `on`, etc.) becomes a reactively-bound element property. Provide a function value to subscribe it to signal changes so the DOM stays in sync; a function nested inside an object value (`data: { label: () => … }`) is assigned as is, not bound. Reactive functions receive `this` bound to the rendered Node, and event handlers have `this` bound to the element.
-
-```js
-render(
-  {
-    tagName: "p",
-    // static — set once
-    style: { color: "red" },
-    // subproperties that stay in sync with state.count
-    dataset: { count: () => state.count },
-    // reactive — syncs when state.count changes
-    textContent: () => `Count: ${state.count}`,
-    // derived className from multiple signal properties
-    // null, undefined, and boolean entries are skipped
-    className: () => [
-      "counter",
-      state.count > 0 ? "active" : null,
-      !state.activeCount ? "empty" : null,
-    ],
-  },
-  document.body,
-);
-```
-
-Known config keys and what they do:
-
-- `tagName` (`string`) — Tag name (e.g., "div", "span"). Defaults to "div".
-- `use` (`string | Element`) — Selector string (`div#id.cls`), HTML snippet, or existing element to reuse. Overrides `tagName`. See [Tag selector syntax](#tag-selector-syntax-in-use).
-- `className` (`ReactiveProperty<ClassName | ClassName[]>`) — Sets CSS classes, replacing any the element already has (including those from a `use` selector). Array entries become separate classes (entries containing spaces are split); `null`, `undefined`, and booleans are skipped, strings and numbers are used as is.
-- `classList` (`ReactiveProperty<ClassName | ClassName[]>`) — An alias of `className`; both set the same class list, so use only one of them.
-- `style` (`ReactiveProperty<Record<string, unknown>>`) — Inline styles. Keys are camelCase (`backgroundColor`) or kebab-case (`background-color`); `null` or `undefined` clears the property.
-- `attributes` (`ReactiveProperty<Record<string, unknown>>`) — Arbitrary HTML attributes (`for`, `aria-label`, etc.). Use for non-property attributes. Values are converted to strings (`false` becomes `"false"`); `null` or `undefined` removes the attribute.
-- `dataset` (`ReactiveProperty<Record<string, unknown>>`) — Sets `element.dataset` entries (renders as `data-` attributes). Keys are camelCase (`userId` → `data-user-id`); a kebab-case key (`user-id`) throws a `SyntaxError`.
-- `children` (`ReactiveProperty<NodeConfig | NodeConfigList>`) — Child nodes or configs; nested arrays are flattened in order. `null`, `undefined`, and booleans are skipped; strings and numbers render as text nodes (`0` is a value); a `DocumentFragment` contributes its child nodes.
-- `on` (`Record<string, handler>`) — Event listeners. Keys are event names (`click`, `change`, `keydown`, etc.). Handlers receive the event; `this` is bound to the element. Also accepts lifecycle keys: `mounted`, `removed`, `updated`.
-- `shadowRootMode` (`"open" | "closed"`) — Attaches a Shadow DOM root. Children render inside the shadow tree. The `children` diff does not compare shadow content, so list items with a shadow root need a distinguishing attribute.
-- `adoptedStyleSheets` (`CSSStyleSheet[]`) — Style sheets adopted by the shadow root.
-- `namespaceURI` (`string`) — Explicit namespace URI; auto-detected for SVG and MathML when omitted.
-
-Element properties such as `checked`, `disabled`, `required`, or `value` stay in sync directly on the config (not inside `attributes`: `attributes: { disabled: false }` sets `disabled="false"`, which still disables the element). Provide a function to make them reactive:
-
-```js
-render(
-  {
-    tagName: "input",
-    type: "checkbox",
-    // stays in sync with item.done changes
-    checked: () => item.done,
-  },
-  document.body,
-);
-```
-
-Reactive functions can also be **async** — when they return a `Promise`, Neux updates the DOM in sync with the resolved value:
-
-```js
-const state = signal({
-  page: 1,
-  async fetchPage() {
-    const res = await fetch(
-      `https://jsonplaceholder.typicode.com/posts/${this.page}`,
-    );
-    return res.json();
-  },
-});
-render(
-  {
-    children: async () => {
-      const data = await state.fetchPage();
-      return [{ tagName: "h3", textContent: data.title }];
-    },
-  },
-  document.body,
-);
-```
-
-- Returning `undefined` or `null` from a reactive function clears the binding: it removes the attribute, style property, or dataset entry, and restores the original value of a plain element property (for example `textContent` becomes empty).
-- A reactive function that returns a `Promise` applies only the latest result; a result that arrives after the function re-ran or the element was removed is ignored.
-
-**Done when:** all dynamic properties use reactive functions and static values are set directly.
-
-### 5. Render lists reactively
-
-To render a list that syncs with push, splice, and item mutations:
-
-```js
-render(
-  {
-    tagName: "ul",
-    children() {
-      return state.items.map((item) => ({
-        tagName: "li",
-        // identity so Neux can match DOM nodes during diffing
-        dataset: { id: item.id },
-        // syncs the property only, not the entire element
-        textContent: () => item.text,
-      }));
-    },
-  },
-  document.body,
-);
-```
-
-- The `children` function tracks the array itself — every reactive mutation syncs by re-invoking it, but Neux updates only DOM nodes that actually changed.
-- Individual field accesses inside the callback track those specific properties.
-- An existing `Node` you return (a cached component, for example) is compared like any other child. If an equal child is already there, that child is kept and your node is left untouched: it stays live, but it is not shown. Give it a distinguishing attribute, as for configs, so it counts as a different node. Detached raw DOM nodes (from `document.createElement`) match equal children too, so an unchanged re-run keeps the existing nodes.
-- The diff compares attributes and children, not element properties. Inside a `children` function, bind properties such as `checked` or `value` with a function (`checked: () => item.done`); a plain value (`checked: item.done`) is ignored when an equal existing child is kept.
-- Each child must carry a distinguishing attribute (`data-id`, `id`, etc.), static (`id: item.id`) or reactive (`id: () => item.id`). Neux diffs with `isEqualNode`, so siblings that render the same markup are interchangeable: an equal existing child is kept with its old bindings and handlers, even if it was built from a different item.
-- Shadow DOM content is not compared: children with a `shadowRootMode` that differ only inside their shadow roots count as equal, and the kept one shows its old shadow content. The distinguishing attribute is required for them; a reactive shadow `children` binding does not help, as the kept element's bindings still read the item it was built from.
-
-**Done when:** list renders correctly on push, splice, and individual item property changes. Every child carries a distinguishing attribute for identity matching.
-
-### 6. Handle side effects with effect
-
-For non-UI side reactions (logging, debounced persistence, analytics):
-
-```js
-const dispose = effect(
-  () => state.count, // getter — reads tracked properties
-  (val) => console.log(val), // setter — called with getter return value
-);
-
-// Later, clean up to avoid memory leaks
-dispose();
-```
-
-To read signal properties without subscribing them inside an effect, wrap the read in `untrack()`:
-
-```js
-effect(() => {
-  // subscribes: tracks state.count
-  console.log("Count:", state.count);
-  untrack(() => {
-    // does not subscribe: reads without tracking
-    console.log("Items length:", state.items.length);
-  });
-});
-```
-
-- The getter runs immediately; every signal property read inside is subscribed. Re-runs are batched: one per tick (`setTimeout`), however many subscribed properties changed. Its own writes in the getter do not re-run it (`list.push()` there does not loop); writes in the `setter` callback do. Conditional branches subscribe only the active path — stale dependencies are pruned when conditions flip.
-- Returns value → setter receives the synchronous result.
-- Returns `Promise` → setter receives the resolved value, unless the effect re-ran or was disposed before it resolved.
-- A getter that throws on a re-run unsubscribes the effect permanently — handle errors inside the getter if recovery is needed. An error from a re-run getter, from the setter, or from a rejected promise of the latest run is reported through `reportError` (or `console.error` where unavailable), so it reaches `window.onerror`; the first run's getter error is thrown to the caller and leaves the effect disposed.
-- Always call the returned dispose function when the effect is no longer needed — wire it to `removed` in lifecycle handlers (step 7).
-
-**Done when:** side effects are created and wired for disposal on removal.
-
-### 7. Use lifecycle events
-
-Neux dispatches custom DOM events you can listen for in `on`:
-
-- `mounted` — Element appended to parent (top-down, same order as `removed`, on both the initial mount and a re-mount; no detail). A previously removed node may be re-mounted; `mounted` fires again and its reactive bindings are rebuilt.
-- `removed` — Element removed from a parent (top-down, no detail); dispatched to children inside shadow roots as well. Its reactive bindings are released. Always paired with `mounted`: fresh nodes that a re-render discards because an identical child is already there are destroyed silently (no `mounted`/`removed` for them).
-- `updated` — A bound property changed to a different value on the element; a re-run that resolves to the same value, the first applied value, and a change from a cleared (`null` or `undefined`) binding do not fire it. Detail: `{ property, oldValue, newValue }`; for `className`, the values are arrays of the applied class names, and for `children`, arrays of the child nodes in the DOM.
-
-Clean up effects and subscriptions in `removed`:
-
-```js
-render(
-  {
-    children() {
-      let dispose;
-      return {
-        tagName: "button",
-        on: {
-          mounted() {
-            dispose = effect(() => {
-              /* ... */
-            });
-          },
-          removed() {
-            dispose?.();
-          },
-        },
-      };
-    },
-  },
-  document.body,
-);
-```
-
-`removed` fires only for elements removed by Neux's reactive tree. Wire direct-DOM removals (`el.remove()`, `parent.removeChild(el)`) to their own cleanup path instead.
-
-Lifecycle events follow only the elements Neux inserts (a `children` list or a `render()` target), together with everything already inside them. A rendered element appended with DOM APIs to a parent that is already mounted, such as into a wrapper built with `document.createElement()` after the wrapper was inserted, never receives `mounted`; removing the wrapper later does not fire its `removed`, so its bindings stay live. Build the wrapper with Neux (`{ tagName: "section", children: [inner] }`) or render into it with `render(inner, wrapper)`.
-
-**Done when:** effects are created on mount and disposed on removal, with every dispose path accounted for.
+**Done when:** everything `mounted` creates is stopped by the function it returns or in `removed`, and direct DOM removals have their own cleanup.
 
 ### 8. Add internationalization with i18n
 
@@ -356,116 +256,94 @@ const t = i18n(
   {
     en: {
       greeting: "Hello, %{name}!",
-      nav: { home: "Home", about: "About" },
+      nav: { home: "Home" },
       price: "Price: %{amount}",
-      birthday: "Birthday: %{date}",
     },
     es: {
       greeting: "Hola, %{name}!",
-      nav: { home: "Inicio", about: "Acerca de" },
+      nav: { home: "Inicio" },
       price: "Precio: %{amount}",
-      birthday: "Cumpleaños: %{date}",
     },
   },
-  { language: navigator.language },
+  { language: "en", fallback: "en" }, // defaults: the browser language and "en"
 );
 
-// Flat and dot-separated keys both work
-t("greeting", { name: "Mundo" }); // Hello, Mundo!
+t("greeting", { name: "Ana" }); // Hello, Ana!
 t("nav.home"); // Home
-t("nav"); // nav — a group of keys is not a translation, so the key is returned
-// a key found in no locale is also reported once per locale through reportError (console.error as a fallback)
-// formatting follows the language the result comes from: t(1234.5, "fr") formats as the fallback ("en") when there is no `fr` locale
+t("nav.home", "es"); // Inicio
+t("greeting", { name: "Ana" }, "es"); // Hola, Ana!
 
-// Intl formatting via placeholder arrays [value, options] or direct calls
-t("price", { amount: [12345.67, { style: "currency", currency: "EUR" }] }); // Price: €12,345.67
-t("birthday", { date: [new Date(2026, 6, 30), { dateStyle: "long" }] }); // Birthday: July 30, 2026
-
-t(12345.67, { style: "currency", currency: "EUR" }); // €12,345.67
+// Intl formatting: [value, options] in a placeholder, or a number or date directly
+t("price", { amount: [1234.5, { style: "currency", currency: "EUR" }] }); // Price: €1,234.50
 t(new Date(2026, 6, 30), { dateStyle: "long" }); // July 30, 2026
 ```
 
-To support dynamic locale changes at runtime, pass the current language as the third argument:
+To switch the language at runtime, read it from a signal inside a binding:
 
 ```js
-const state = signal({ lang: "en" });
+const settings = signal({ lang: "en" });
 render(
-  {
-    textContent: () => t("greeting", { name: "Mundo" }, state.lang),
-  },
+  { textContent: () => t("greeting", { name: "Ana" }, settings.lang) },
   document.body,
 );
 ```
 
-**Done when:** all user-facing string literals are passed through `t()` with a key.
+- A code matches the nearest locale, ignoring case and `_`/`-`: `es-MX` uses `es`. A key missing there is looked up only in the fallback, so keep a regional locale such as `en-GB` complete.
+- A key found nowhere, or one that names a group (`"nav"`), is returned as is and reported once per locale through `reportError`. A placeholder without a value stays in the text.
+- Formatting follows the locale the text comes from. Only the language, script, and region of a code count: pass `numberingSystem: "latn"` as an option, not `ar-u-nu-latn`.
+- Locale codes are read once. To load a locale later, list it from the start (`de: {}`) and assign it to the map when loaded.
 
----
+**Done when:** all user-facing strings go through `t()`.
 
 ## Reference
 
 ### Reactive contexts (isolation)
 
-By default all signals share a global reactive context. To isolate groups of signals so they stay in sync only within their own scope:
+All signals share a global context. A plugin or library can isolate its own by passing an object as `this` to every function involved:
 
 ```js
 const ctx = {};
-const isolatedState = signal.call(ctx, { count: 0 });
-// Only effects also called with `ctx` will track this signal
-effect.call(ctx, () => console.log(isolatedState.count));
-// Bind render (and untrack) to the same context so bindings track it too
-render.call(ctx, { textContent: () => isolatedState.count }, document.body);
+const isolated = signal.call(ctx, { count: 0 });
+effect.call(ctx, () => console.log(isolated.count));
+render.call(ctx, { textContent: () => isolated.count }, document.body);
+untrack.call(ctx, () => isolated.count);
 ```
 
-Use when building plugins or libraries where signals must not interfere with the host app's reactivity.
+Effects and bindings track only signals of their own context. Inside a signal's method, call `effect()` as is: `effect.call(this, …)` would not track the signal.
 
-### Tag selector syntax in `use`
-
-The `use` field accepts several formats:
-
-**CSS-like selector** — sets tag, `id`, and `className`:
+### The `use` key
 
 ```js
+// selector: "tag#id.class", the tag is optional
 render({ use: "div#my-id.primary.large" });
-// <div id="my-id" class="primary large">
-```
-
-**HTML markup string** — parsed through a `<template>` to create the element:
-
-```js
+// HTML markup: its first element is used
 render({ use: "<span data-info='x'>content</span>", className: "highlight" });
-// <span data-info="x" class="highlight">content</span>
+// existing element: bindings and listeners are attached to it
+render({ use: document.querySelector("#app"), className: "ready" });
 ```
 
-Only the first element of the markup is used. Markup with no element (plain text such as `"hello world"`, or a comment) yields an empty `div`, ignoring `tagName`.
-
-**Existing Element instance** — reused directly instead of creating a new node:
-
-```js
-const el = document.createElement("div");
-render({ use: el, className: "reused" }); // returns `el` with classes applied
-```
-
-Render a given element only once: passing the same element to `render()` again attaches its event listeners and reactive bindings a second time.
+- In a selector, `.` and `#` always start a new class or id: set a class such as `p-1.5` with `className`. Others (`md:flex`, `w-1/2`) are fine.
+- A string with a `<` or inner whitespace is markup, and markup without an element renders an empty `div`. It is parsed as HTML: for a lone `<circle/>`, use `tagName: "circle"`.
+- Render an existing element only once, or its listeners and bindings are attached twice.
 
 ### Refresh a binding manually
 
-Fire a `refresh` custom event to re-run an element's reactive functions when they read plain (non-signal) data:
+For bindings that read plain (non-signal) data. Prefer signals:
 
 ```js
-element.dispatchEvent(new CustomEvent("refresh", { detail: ["textContent"] })); // re-run the given property paths, e.g. "style.color"
-element.dispatchEvent(new CustomEvent("refresh")); // re-run all functions
+element.dispatchEvent(new CustomEvent("refresh")); // re-run all bindings of this element
+element.dispatchEvent(
+  new CustomEvent("refresh", { detail: ["textContent", "style.color"] }),
+);
 ```
 
-Static values are not re-applied, and child elements are not refreshed. Prefer signals: they re-run only what changed.
+Static values, parents, and children are not refreshed.
 
 ### Exported TypeScript types
 
-- `ReactiveProperty<T>` — `T | ((this: Node) => T | Promise<T>)` — a static value or a (possibly async) function that returns one, with `this` bound to the element
-- `NodeConfig` — `ElementConfig | Node | string | number | boolean | null | undefined` — valid child config values (`null`, `undefined`, and booleans are skipped; strings and numbers render as text nodes)
-- `NodeConfigList` — `(NodeConfig | NodeConfigList)[]` — a list of child configs, which may contain further lists (flattened in order)
-- `ClassName` — `string | number | boolean | null | undefined` — a single `className` entry; `null`, `undefined`, and booleans are skipped
-- `ElementConfig` — full config interface with all known keys and reactive properties
-- `ElementLifecycle` — typed handlers for `mounted`, `removed`, `updated` events
-- `Translator` — function signature returned by `i18n()`
-
-Use these types to annotate component props, state shape, and translation functions in typed projects.
+- `ElementConfig` — an element config; `NodeConfig` — any single child value; `NodeConfigList` — a (nested) list of them
+- `ReactiveProperty<T>` — a `T`, or a function that returns a `T` or `Promise<T>`
+- `ElementFunction<A, R>` — a function with the element as `this`: an `HTMLElement`, unless it declares another type (`this: HTMLInputElement`, `this: SVGElement`, `this: MathMLElement`)
+- `ClassName` — one `className` entry
+- `ElementLifecycle` — handlers of `mounted`, `removed`, and `updated`
+- `Translator` — the function returned by `i18n()`

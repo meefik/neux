@@ -50,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `i18n()` treats a `null` `language`, `fallback`, or placeholder options (`[value, null]`) as omitted instead of throwing.
 - `Translator` accepts values typed as `Intl.NumberFormatOptions` or `Intl.DateTimeFormatOptions`.
 - `render.call(ctx, […])` and `render.bind(ctx)([…])` accept an array of configs; both now return `any` instead of `Node`.
+- Documentation: `README.md` and `SKILL.md` are shorter, corrected, and cover errors in bindings, `updated` property paths, and `i18n()` defaults. The daisyUI and to-do examples are fixed.
+- Documentation: new notes that a key missing from a regional locale (`en-GB`) is looked up in the fallback, not in `en`, that `i18n()` does not find a language added later, that `style` ignores values with `!important`, and that `signal()` does not support class instances.
 
 ## [0.19.0] - 2026-10-21
 
