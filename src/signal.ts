@@ -8,7 +8,14 @@
  * @module signal
  */
 
-import { getOrCreate, hasOwn, report, RUN } from "./helpers.js";
+import {
+  getOrCreate,
+  hasOwn,
+  RAW_KEY,
+  report,
+  RUN,
+  unwrap,
+} from "./helpers.js";
 
 /** Internal runtime state used for tracking active effects per context. */
 interface Runtime {
@@ -46,14 +53,14 @@ interface Meta {
   deps: Deps;
   /** The one proxy of the object. */
   proxy: Record<PropertyKey, unknown>;
-  /** Methods bound to the proxy, per key, until the key is written. */
-  methods?: Map<PropertyKey, unknown>;
+  /** The function bound to the proxy for each method read from it. */
+  methods?: WeakMap<object, unknown>;
 }
 
 const META = new WeakMap<object, Meta>();
+/** Functions that a proxy bound; one stored back in a signal is not bound again, so it keeps its identity. */
+const BOUND = new WeakSet<object>();
 const RUNTIME_KEY: unique symbol = Symbol();
-/** Key that a proxy answers with its object, so a proxy is stored and wrapped as its object. */
-const RAW_KEY: unique symbol = Symbol();
 /** Dependency key for the set of an object's own keys. */
 const ITERATE: unique symbol = Symbol();
 const GLOBAL: Context = {};
@@ -129,10 +136,12 @@ function rerun(eff: Effect): void {
 /**
  * Resolves the context for a `this` value. Module namespace objects (from
  * `import * as neux` or the UMD global, called as `neux.signal()`) are not
- * contexts and resolve to the global one.
+ * contexts and resolve to the global one. A signal stands for its object, as its
+ * proxy would wrap the runtime stored on it.
  */
 function getContext(thisArg: Record<PropertyKey, any> | void): Context {
-  return thisArg && thisArg[Symbol.toStringTag] !== "Module" ? thisArg : GLOBAL;
+  const ctx = unwrap(thisArg);
+  return ctx && ctx[Symbol.toStringTag] !== "Module" ? ctx : GLOBAL;
 }
 
 /** Returns the runtime of the context for `thisArg`, creating it on first use. */
@@ -154,7 +163,7 @@ function unsubscribe(eff: Effect): void {
 /**
  * Wraps `data` in a reactive Proxy, or returns its existing proxy; a proxy is
  * returned as is. Nested plain objects and arrays are wrapped on first read,
- * and methods are bound to the proxy and cached until the property is written.
+ * and each method is bound to the proxy once.
  */
 function wrap(
   data: Record<PropertyKey, unknown>,
@@ -166,11 +175,6 @@ function wrap(
   const meta = { ctx, deps: new Map() } as Meta;
   META.set(data, meta);
 
-  function flush(prop: PropertyKey): void {
-    meta.methods?.delete(prop);
-    schedule(meta, prop);
-  }
-
   meta.proxy = new Proxy(data, {
     get(obj, prop, recv) {
       if (prop === RAW_KEY) return obj;
@@ -180,17 +184,19 @@ function wrap(
       // Checked by prototype, so a plain object with its own `constructor` key is wrapped too.
       const proto =
         typeof val === "object" && val && Object.getPrototypeOf(val);
-      // A getter computes its value on every read, so it is never cached or wrapped.
+      // An own getter computes its value on every read, so it is never cached or
+      // wrapped. Inherited ones are not checked: class instances are unsupported.
       if (
         (isFn || proto === Object.prototype || proto === Array.prototype) &&
         !Object.getOwnPropertyDescriptor(obj, prop)?.get
       ) {
         if (!isFn) return wrap(val as Record<PropertyKey, unknown>, ctx);
-        return getOrCreate((meta.methods ||= new Map()), prop, () =>
-          isClass(val as Function)
-            ? val
-            : (val as (...args: unknown[]) => unknown).bind(recv),
-        );
+        if (BOUND.has(val) || isClass(val)) return val;
+        return getOrCreate((meta.methods ||= new WeakMap()), val, () => {
+          const bound = val.bind(recv);
+          BOUND.add(bound);
+          return bound;
+        });
       }
       return val;
     },
@@ -205,12 +211,20 @@ function wrap(
       return Reflect.ownKeys(obj);
     },
 
+    // Reached by `Object.hasOwn()`, and by `Object.keys()` for every key, so it
+    // tracks the set of keys: tracking `prop` would re-run the latter on every
+    // value change.
+    getOwnPropertyDescriptor(obj, prop) {
+      track(meta, ITERATE);
+      return Reflect.getOwnPropertyDescriptor(obj, prop);
+    },
+
     set(obj, prop, value, recv) {
       // A proxy is stored as its object, so the data stays plain and reads back
       // as the same proxy; a setter still gets the proxy, so its writes are reactive.
       const val = Object.getOwnPropertyDescriptor(obj, prop)?.set
         ? value
-        : (value?.[RAW_KEY] ?? value);
+        : unwrap(value);
       // Reads made by a getter or setter do not subscribe the writing effect,
       // but writes made by a setter still count as its own.
       const runtime = ctx[RUNTIME_KEY];
@@ -237,10 +251,20 @@ function wrap(
       }
       // A rejected write (e.g. to a getter-only property) changes nothing.
       if (ok) {
-        if (!had || !Object.is(old, val)) flush(prop);
-        if (!had) flush(ITERATE);
+        // Both are unwrapped, as a list built from signal items, such as by
+        // `filter()`, holds proxies. A method written back is its bound copy.
+        if (
+          !had ||
+          !(
+            Object.is(unwrap(old), unwrap(val)) ||
+            (BOUND.has(val as object) &&
+              meta.methods?.get(old as object) === val)
+          )
+        )
+          schedule(meta, prop);
+        if (!had) schedule(meta, ITERATE);
         // An index written past the end grows the array without a `length` write.
-        if (isArray && obj.length !== oldLength) flush("length");
+        if (isArray && obj.length !== oldLength) schedule(meta, "length");
         // A shorter array drops its tail: notify readers of the dropped indices and of the keys.
         if (isArray && prop === "length" && (val as number) < oldLength) {
           for (const k of meta.deps.keys()) {
@@ -249,9 +273,9 @@ function wrap(
               String(+k) === k &&
               +k >= (val as number)
             )
-              flush(k);
+              schedule(meta, k);
           }
-          flush(ITERATE);
+          schedule(meta, ITERATE);
         }
       }
       return ok;
@@ -261,8 +285,8 @@ function wrap(
       const had = hasOwn(obj, prop);
       const ok = Reflect.deleteProperty(obj, prop);
       if (ok && had) {
-        flush(prop);
-        flush(ITERATE);
+        schedule(meta, prop);
+        schedule(meta, ITERATE);
       }
       return ok;
     },
@@ -281,6 +305,8 @@ function wrap(
  * `state.selected = state.items[0]` keeps `state.selected === state.items[0]`;
  * a proxy is stored as its plain object. Wrapping an object a second time, or
  * passing a signal to `signal()`, returns the existing proxy and its context.
+ * The proxy is not the original object, so `state.items.includes(original)` is
+ * `false`; compare a field such as `id`, or an item read from the signal.
  * Writing an index past the end of an array re-runs the effects that read
  * `length`; assigning a smaller `length` re-runs the effects that read
  * `length`, a dropped index, or the keys.
@@ -299,7 +325,10 @@ function wrap(
  * @this {object} Reactive context; defaults to the shared global context when
  *     called without an explicit receiver. To isolate signals, bind or call with
  *     a custom object: `signal.call(myCtx, data)`.
- * @param data The initial data. Defaults to an empty plain object.
+ * @param data The initial data, a plain object or array. Defaults to an empty
+ *     plain object. A class instance is not supported: simple ones may work, but
+ *     methods that use `#private` fields, and those of built-ins such as `Map`
+ *     and `Date`, throw a `TypeError`.
  * @returns A reactive Proxy that mirrors `data`, preserving array vs object shape.
  *
  * @category Signal
@@ -407,6 +436,9 @@ export function untrack<T = any>(this: object | void, fn: () => T): T {
  * is unavailable) rather than thrown, so other effects of the same update still
  * run. A promise that rejects is reported the same way, unless the effect re-ran
  * or was disposed in the meantime, and the effect keeps running.
+ *
+ * An effect created inside another effect is independent: a re-run of the outer
+ * one does not dispose it, so dispose it there before creating it again.
  *
  * The context is determined by `this`, following the same rules as
  * {@link signal}.

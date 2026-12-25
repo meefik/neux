@@ -363,6 +363,39 @@ suite("signal", async () => {
     equal(outer.setter.count, 1, "and in the setter");
   });
 
+  await test("tracks own-property checks by the set of keys", async () => {
+    const s = signal<Record<string, number>>({ a: 1 });
+    const descriptor = track(() => Object.getOwnPropertyDescriptor(s, "b"));
+    const method = track(() => s.hasOwnProperty("b"));
+    const keys = track(() => Object.keys(s));
+
+    s.a = 2;
+    await tick();
+    deepEqual(
+      [descriptor.count, method.count, keys.count],
+      [1, 1, 1],
+      "a value change does not affect the keys",
+    );
+
+    s.b = 1;
+    await tick();
+    deepEqual([descriptor.count, method.count, keys.count], [2, 2, 2]);
+  });
+
+  await test("writing back an item of a list that holds proxies is not a change", async () => {
+    const s = signal({ items: [{ id: 1 }, { id: 2 }] });
+    s.items = s.items.filter(() => true);
+    const runs = track(() => s.items[0]);
+
+    s.items[0] = s.items[0];
+    await tick();
+    equal(runs.count, 1);
+
+    s.items[0] = s.items[1];
+    await tick();
+    equal(runs.count, 2, "another item is");
+  });
+
   await test("a rejected write does not re-run effects", async () => {
     const s = signal({
       get ro() {
@@ -760,6 +793,39 @@ suite("signal", async () => {
     equal(state.plain(), state, "a plain function is still bound");
   });
 
+  await test("a function in a signal list keeps its identity when the list changes", async () => {
+    // Arrange
+    const state = signal({ list: [() => 0, () => 1, () => 2] });
+    const item = state.list[2];
+    let runs = 0;
+    const dispose = effect(() => {
+      state.list.forEach((fn) => fn());
+      runs++;
+    });
+    // Act
+    state.list.splice(0, 3, ...state.list);
+    await tick();
+    state.list.splice(0, 1);
+    const index = state.list.indexOf(item);
+    state.list = state.list.filter((fn) => fn() > 1);
+    // Assert
+    equal(runs, 1, "writing the same functions back re-runs nothing");
+    equal(index, 1);
+    equal(state.list[0], item, "also in a list built from its items");
+    dispose();
+  });
+
+  await test("a method replaced without a signal write reads as the new one", () => {
+    // Arrange
+    const data = { fn: () => 1 };
+    const state = signal(data);
+    state.fn();
+    // Act
+    data.fn = () => 2;
+    // Assert
+    equal(state.fn(), 2);
+  });
+
   await test("an effect is not re-run by its own writes", async () => {
     const s = signal({ n: 0, runs: 0, log: [] as number[], order: [2, 1] });
     const runs = track(() => {
@@ -863,5 +929,63 @@ suite("signal", async () => {
     deepEqual(seen, [0, 10, 11, 10, 5], "so does a write after its own");
     disposeFirst();
     dispose();
+  });
+
+  await test("a signal works as a context", async () => {
+    const ctx = signal({});
+    const state = signal.call(ctx, { count: 0 });
+    const seen: number[] = [];
+
+    effect.call(ctx, () => seen.push(state.count));
+    state.count = 1;
+    await wait(0);
+
+    deepEqual(seen, [0, 1]);
+  });
+
+  await test("reads after untrack() in the same getter are tracked", async () => {
+    const state = signal({ skipped: 0, read: 0 });
+    const runs = track(() => {
+      untrack(() => state.skipped);
+      return state.read;
+    });
+
+    state.read = 1;
+    await tick();
+
+    equal(runs.count, 2);
+  });
+
+  await test("reads in an effect setter are not tracked", async () => {
+    const state = signal({ value: 0, other: 0 });
+    let runs = 0;
+    effect(
+      () => {
+        runs++;
+        return state.value;
+      },
+      () => state.other,
+    );
+
+    state.other = 1;
+    await tick();
+
+    equal(runs, 1);
+  });
+
+  await test("listing keys tracks an empty object, but not writes to existing indices", async () => {
+    const state = signal<{ map: Record<string, number>; list: number[] }>({
+      map: {},
+      list: [1, 2],
+    });
+    const map = track(() => Object.keys(state.map));
+    const list = track(() => Object.keys(state.list));
+
+    state.map.a = 1;
+    state.list[0] = 9;
+    await tick();
+
+    equal(map.count, 2, "the first key re-runs the effect");
+    equal(list.count, 1, "the keys of the list are the same");
   });
 });

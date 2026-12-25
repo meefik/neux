@@ -10,6 +10,23 @@
 export const RUN: unique symbol = Symbol();
 
 /**
+ * Key that a signal proxy answers with its object, so a proxy is stored and
+ * wrapped as its object.
+ *
+ * @internal
+ */
+export const RAW_KEY: unique symbol = Symbol();
+
+/**
+ * Returns the object of a signal proxy, or any other value as is.
+ *
+ * @internal
+ */
+export function unwrap(value: any): any {
+  return value?.[RAW_KEY] ?? value;
+}
+
+/**
  * Reports an error without throwing, so the caller keeps running: through
  * `reportError` where available (so it reaches `window.onerror`), otherwise to
  * the console.

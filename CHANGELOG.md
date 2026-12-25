@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Object.hasOwn(state, key)` and `state.hasOwnProperty(key)` in an effect re-run it when keys are added or removed.
+- Writing back an unchanged item (`state.items = state.items.filter(…)`) or function no longer re-runs effects, and a function in a signal list keeps its identity when the list changes, so `state.handlers.indexOf(fn)` finds it.
+- A method replaced with `Object.defineProperty()` or on the original object no longer reads as the old one.
+- A signal can be used as a context (`effect.call(state, …)`) instead of throwing.
 - `i18n()` treats a `null` `language`, `fallback`, or placeholder options (`[value, null]`) as omitted instead of throwing.
 - `Translator` accepts values typed as `Intl.NumberFormatOptions` or `Intl.DateTimeFormatOptions`.
 
