@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `updated` no longer fires when a binding returns `NaN` again.
 - A `refresh` event that bubbles from a descendant no longer re-runs the bindings of its ancestors.
 - A `children` update removes dropped nodes before placing the others, so kept nodes and their focus stay put. A node that does move keeps its focus and state where the browser supports `moveBefore()`.
-- A `children` update no longer replaces a reordered child that got an attribute late and no longer drops an element for an equal one that Neux did not build.
+- A `children` update no longer replaces a reordered child that got an attribute late or a moved `template` whose `content` changed, and no longer drops an element for an equal one that Neux did not build.
 - A `children` update that the DOM rejects midway no longer leaves live bindings on removed elements, inserted ones without `mounted`, or nodes that a later `null` does not remove.
 - A `render()` call that throws removes the nodes it had appended and releases their bindings.
 - The `children` of a `template`, and anything rendered into one, go into its `content`.
@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Elements in the closed shadow root of a custom element, and those rendered into a wrapper that was added with DOM APIs to a mounted parent, receive `removed` and release their bindings; the former also receive `mounted`.
 - A node that a `mounted` handler removes before its own turn is no longer mounted, and its bindings are released.
 - A `mounted` handler fired by a `render()` call inside an effect or a `children` function no longer subscribes it to the signals the handler reads, and the handler's writes re-run it.
+- An element that a `children` function renders elsewhere during a re-mount receives `mounted` right away, not at the next render.
 - `i18n()` treats a `null` `language`, `fallback`, or placeholder options (`[value, null]`) as omitted instead of throwing.
 - `Translator` accepts values typed as `Intl.NumberFormatOptions` or `Intl.DateTimeFormatOptions`.
 - `render.call(ctx, […])` and `render.bind(ctx)([…])` accept an array of configs; both now return `any` instead of `Node`.

@@ -29,15 +29,6 @@ const ATTR_BY_PROP: Record<string, string> = {
   relList: "rel",
 };
 
-/** Patterns for detecting markup, parsing tag selectors, and splitting class names. */
-const HTML_RE = /[<\s]/u;
-const PARSE_TAG_RE = /([.#]?[^\s#.]+)/gu;
-const WHITESPACE_RE = /\s+/u;
-
-/** Matches the config keys whose value is a list or a map. */
-const COLLECTION_RE =
-  /^(children|className|classList|attributes|style|dataset)$/u;
-
 /** Returns the sort order of a config key; keys of the same order stay as listed. */
 function orderOf(key: string): number {
   return key === "multiple"
@@ -181,16 +172,12 @@ export interface ElementLifecycle {
   >;
 }
 
-/**
- * Checks whether a value is a plain object (including one with a null
- * prototype) or an array.
- */
-function isPlainObjectOrArray(value: unknown): boolean {
+/** Checks whether a value is a plain object, including one with a null prototype. */
+function isPlainObject(value: unknown): value is Record<string, any> {
   return (
     typeof value === "object" &&
     value !== null &&
-    (Array.isArray(value) ||
-      [Object.prototype, null].includes(Object.getPrototypeOf(value)))
+    [Object.prototype, null].includes(Object.getPrototypeOf(value))
   );
 }
 
@@ -205,28 +192,38 @@ function dispatchEvent(
   target.dispatchEvent(new window.CustomEvent(event, { detail }));
 }
 
+/** How far a node is in its lifecycle; inlined by the build. */
+const enum Phase {
+  /** The node is not inserted, or received `removed`. */
+  None,
+  /** The node was inserted by a build in progress, which requests `mounted`. */
+  Armed,
+  /** A `mounted` cascade has yet to reach the node. */
+  Pending,
+  /** The node received `mounted`, and has yet to receive `removed`. */
+  Mounted,
+}
+
 /** Neux state kept on a node, under the private {@link STATE} key. */
 interface NodeState {
   /**
-   * Releases the reactive bindings of an element built by `createNode`, on
+   * Releases the reactive bindings of an element built by `createNodes`, on
    * removal or when the node is discarded without being inserted; a later
    * mount rebuilds them.
    */
   dispose?: () => void;
   /** Rebuilds the bindings of a re-mounted element; runs before its `mounted` event. */
   remount?: () => void;
-  /** The shadow root attached by `createNode`, including a closed one that `shadowRoot` hides, or the content of a `template`. */
+  /** The shadow root that Neux rendered into (`shadowRoot` hides a closed one), or the content of a `template`. */
   shadow?: DocumentFragment;
-  /** The `template` whose content this fragment is; the DOM has no link back. */
-  host?: Node;
   /**
-   * Set while the node is inserted into a parent and not yet removed. Keeps
+   * How far the node is in its lifecycle; unset while it is not inserted. Keeps
    * `mounted`/`removed` strictly paired: without it, rebuilding a re-mounted
    * element re-fires `mounted` for a child the re-patch already inserted, and
    * the re-patch diff re-fires `removed` for a child already detached with its
    * parent.
    */
-  mounted?: boolean;
+  phase?: Phase;
 }
 
 /** Key of the {@link NodeState} on a node; it is collected with the node. */
@@ -236,17 +233,25 @@ const STATE: unique symbol = Symbol();
 type StatefulNode = Node & { [STATE]?: NodeState };
 
 /** Returns the state of a node, creating it on first use. */
-function stateOf(node: Node): NodeState {
-  const stateful = node as StatefulNode;
-  return stateful[STATE] ?? (stateful[STATE] = {});
+function stateOf(node: StatefulNode): NodeState {
+  return node[STATE] ?? (node[STATE] = {});
 }
 
-/** Returns the content of a `template`, linking the two for the lifecycle cascade. */
-function contentOf(template: HTMLTemplateElement): DocumentFragment {
-  const { content } = template;
-  stateOf(template).shadow = content;
-  stateOf(content).host = template;
-  return content;
+/** Moves a node to `phase`, unless it is mounted already. */
+function advance(node: Node, phase: Phase): void {
+  const state = stateOf(node);
+  if (state.phase !== Phase.Mounted) state.phase = phase;
+}
+
+/**
+ * Returns the node that holds the children of a parent: the content of a
+ * `template`, or the parent itself. The DOM has no link from the content back
+ * to its template, so it gets a `host`, as a shadow root has.
+ */
+function holderOf<T>(parent: T): T | DocumentFragment {
+  if (!(parent instanceof window.HTMLTemplateElement)) return parent;
+  stateOf(parent).shadow = parent.content;
+  return Object.assign(parent.content, { host: parent });
 }
 
 /**
@@ -257,14 +262,14 @@ function contentOf(template: HTMLTemplateElement): DocumentFragment {
  * the build order (children before parent).
  */
 let depth = 0;
-/** Nodes armed for `mounted`, flushed by {@link flushMounts}. */
-const armed = new Set<Node>();
-/**
- * Nodes a `mounted` cascade has yet to reach, at any depth. A handler that
- * removes one first takes it out, so it is neither mounted nor left with live
- * bindings.
- */
-const pending = new Set<Node>();
+/** Nodes armed since the last {@link flushMounts}. */
+let armed: Node[] = [];
+
+/** Requests `mounted` for a node inserted by the build in progress. */
+function arm(node: Node): void {
+  advance(node, Phase.Armed);
+  armed.push(node);
+}
 
 /**
  * Lists the child nodes of a node in tree order: those of its shadow root
@@ -277,24 +282,25 @@ function childNodesOf(node: Node): Node[] {
 }
 
 /**
- * Releases a node's own reactive bindings, and recursively those of its child
- * nodes. Used for a freshly created node that the diff did not keep: it was
- * never inserted into the DOM, so it never received `mounted` — and must not
- * fire `removed` either. Its descendants are disarmed, so none of them receives
- * `mounted` either. Only the children of a supplied element rendered without a
- * target have already received it: they fire `removed`, so a later mount
- * rebuilds their bindings.
+ * Releases the bindings of a node taken out of the DOM and, in tree order,
+ * those of its child nodes. A mounted node fires `removed` first. The cascade
+ * passes through nodes that Neux did not build, such as a supplied wrapper
+ * element, so the Neux elements inside them are released too. An element that
+ * was built but never inserted by Neux is left alone, unless `discard` is set.
+ *
+ * A node still waiting for its `mounted`, like a fresh one that the diff did
+ * not keep, is discarded with all its child nodes: none of them receives
+ * `mounted` any more, and only those that already did fire `removed`.
  */
-function destroyNode(root: Node): void {
-  armed.delete(root);
-  pending.delete(root);
-  const state = (root as StatefulNode)[STATE];
-  if (state?.mounted) {
-    state.mounted = false;
-    dispatchEvent(root, "removed");
-  }
+function release(node: StatefulNode, discard?: boolean): void {
+  const state = node[STATE];
+  const phase = state?.phase;
+  if (!discard && !phase && state?.dispose) return;
+  if (phase) state.phase = Phase.None;
+  if (phase === Phase.Mounted) dispatchEvent(node, "removed");
+  else if (phase) discard = true;
   state?.dispose?.();
-  for (const child of childNodesOf(root)) destroyNode(child);
+  for (const child of childNodesOf(node)) release(child, discard);
 }
 
 /** Runs `fn` as a build: `mounted` requests armed inside it fire once the outermost build ends. */
@@ -310,9 +316,9 @@ function build<T>(context: object | void, fn: () => T): T {
 }
 
 /**
- * Fires `mounted` on `node` and then, in tree order, on each of its child
- * nodes (shadow-root children included) — a top-down cascade. Text nodes are
- * reached too, so none stays armed after a re-mount rebuilds its children.
+ * Fires `mounted` on a pending node and then, in tree order, on each of its
+ * child nodes (shadow-root children included) — a top-down cascade. Text nodes
+ * are reached too, so none stays armed after a re-mount rebuilds its children.
  * Reused or already-mounted descendants are skipped, and a `mounted` handler
  * that mutates the child list is respected because the children are
  * snapshotted after the node's own event is dispatched (so children a handler
@@ -320,122 +326,101 @@ function build<T>(context: object | void, fn: () => T): T {
  */
 function fireMount(node: Node): void {
   const state = stateOf(node);
-  if (!pending.delete(node) || state.mounted) return;
-  armed.delete(node);
-  state.mounted = true;
+  if (state.phase !== Phase.Pending) return;
+  state.phase = Phase.Mounted;
+  // The rebuild may create fresh children. Their `mounted` is only armed: the
+  // cascade below reaches them after this element's own handlers have run.
+  depth++;
   try {
     state.remount?.();
   } catch (e) {
     // The node is already inserted, and the nodes after it still need mounting.
     report(e);
   }
+  depth--;
   dispatchEvent(node, "mounted");
   const children = childNodesOf(node);
-  // The node's own handler removed it, so its children are never mounted.
-  if (!state.mounted) return children.forEach(destroyNode);
-  for (const child of children) pending.add(child);
-  for (const child of children) fireMount(child);
+  // The node's own handler may have removed it; its children are never mounted then.
+  const isLive = state.phase === Phase.Mounted;
+  for (const child of children) {
+    if (isLive) advance(child, Phase.Pending);
+    else release(child, true);
+  }
+  children.forEach(fireMount);
 }
 
 /**
  * Fires the armed `mounted` requests once the outermost build ends, top-down,
- * in document order: an armed node is reached by its ancestor's cascade, so by
- * the time its own turn comes it is already mounted and skipped. Nodes the diff
- * dropped were already disarmed by {@link destroyNode}, preserving the
- * `mounted`/`removed` pairing.
+ * in document order. Nodes the diff dropped were already disarmed by
+ * {@link release}, preserving the `mounted`/`removed` pairing.
  */
 function flushMounts(): void {
+  const phaseOf = (node: StatefulNode) => node[STATE]?.phase;
   // Armed order is children first, as a node is built before its parent. A
   // node below another armed, unmounted node is reached by that ancestor's
   // cascade, so only the roots fire, in build order (document order).
-  const nodes = [...armed];
+  const nodes = armed.filter((node) => phaseOf(node) === Phase.Armed);
   const roots = nodes.filter((node) => {
     let p: Node | null = node;
-    // Only a shadow root leads to its host; `<a>` and `<area>` have a string `host`.
+    // Only a fragment leads to its host; `<a>` and `<area>` have a string `host`.
     while (
-      (p =
-        p.parentNode ??
-        (p instanceof window.ShadowRoot
-          ? p.host
-          : ((p as StatefulNode)[STATE]?.host ?? null)))
+      (p = p.parentNode ?? (p.nodeType === 11 ? (p as ShadowRoot).host : null))
     ) {
-      if ((p as StatefulNode)[STATE]?.mounted) break;
-      if (armed.has(p)) return false;
+      if (phaseOf(p) === Phase.Mounted) break;
+      if (phaseOf(p) === Phase.Armed) return false;
     }
     return true;
   });
-  armed.clear();
-  for (const node of nodes) pending.add(node);
-  for (const node of roots) fireMount(node);
+  armed = [];
+  for (const node of nodes) advance(node, Phase.Pending);
+  roots.forEach(fireMount);
   // A node that a handler took out with DOM APIs was not reached.
-  for (const node of nodes) pending.delete(node);
+  for (const node of nodes) advance(node, Phase.None);
+  // A re-mount arms the nodes it rebuilds, which the cascade reached, and those
+  // that its bindings rendered elsewhere, which it did not.
+  if (armed.length) flushMounts();
 }
 
 /**
- * Dispatches `removed` on `node`, at most once per insertion, and then, in tree
- * order, on each of its child nodes (shadow-root children included) — the
- * top-down mirror of {@link fireMount}. The cascade passes through nodes that
- * Neux did not build, such as a supplied wrapper element, so the Neux elements
- * inside them still release their bindings.
- */
-function unmountNode(node: Node): void {
-  const state = (node as StatefulNode)[STATE];
-  if (!state?.mounted) {
-    // A re-mount arms the children it rebuilds without flushing them.
-    if (pending.has(node) || armed.has(node)) destroyNode(node);
-    // A wrapper added with DOM APIs was never mounted, but `render()` may have
-    // mounted elements inside it.
-    else if (!state?.dispose) childNodesOf(node).forEach(unmountNode);
-    return;
-  }
-  state.mounted = false;
-  dispatchEvent(node, "removed");
-  state.dispose?.();
-  for (const child of childNodesOf(node)) unmountNode(child);
-}
-
-/**
- * Updates the element's class list by removing all current classes and adding new ones.
- * `null`, `undefined`, and booleans are skipped; entries are split on whitespace.
- * Returns the applied class names without duplicates.
+ * Replaces the classes of an element. `null`, `undefined`, and booleans are
+ * skipped; entries are split on whitespace. Returns the applied class names
+ * without duplicates.
  */
 function updateClassList(el: Element, classList: ClassName[]): string[] {
   const names = new Set(
     classList.flatMap((c) =>
-      c == null || typeof c === "boolean" ? [] : String(c).split(WHITESPACE_RE),
+      c == null || typeof c === "boolean" ? [] : String(c).split(/\s+/),
     ),
   );
   names.delete("");
-  el.classList.remove(...el.classList);
-  el.classList.add(...names);
+  const list = [...names];
   // An empty `class` would make the diff replace the element, as a fresh one has none.
-  if (!names.size) el.removeAttribute("class");
-  return [...names];
+  if (list.length) el.setAttribute("class", list.join(" "));
+  else el.removeAttribute("class");
+  return list;
 }
 
 /**
  * Returns `prev` when it holds the same items as `next`, so an unchanged list
  * (the child nodes, or the class names) fires no `updated`.
  */
-function keepSame(prev: unknown, next: unknown[]): unknown {
-  return Array.isArray(prev) &&
-    prev.length === next.length &&
-    prev.every((item, i) => item === next[i])
+function keepSame(prev: any, next: unknown[]): unknown[] {
+  return prev?.length === next.length &&
+    next.every((item, i) => item === prev[i])
     ? prev
     : next;
 }
 
 /**
- * Returns a config or map with the functions of its object when it is a signal
- * proxy: the proxy binds them to itself, but their `this` is the element. Other
- * values are still read through the proxy, so nested objects stay reactive.
+ * Copies a config or map. The proxy of a signal binds the functions it returns
+ * to itself, but their `this` is the element, so they are taken from its
+ * object. Other values are still read through the proxy, so nested objects stay
+ * reactive.
  */
 function unbind(map: Record<string, any>): Record<string, any> {
-  const raw = unwrap(map);
-  if (raw === map) return map;
   const copy = { ...map };
   for (const key in copy) {
-    if (typeof copy[key] === "function") copy[key] = raw[key];
+    if (typeof copy[key] === "function") copy[key] = unwrap(map)[key];
   }
   return copy;
 }
@@ -447,11 +432,9 @@ function unbind(map: Record<string, any>): Record<string, any> {
  * child config is not copied: its fields are bound with functions of their own.
  */
 function readCollection(root: string, value: unknown): unknown {
-  if (Array.isArray(value))
-    return value.flat(root === "children" ? Infinity : 0);
-  return root !== "children" && isPlainObjectOrArray(value)
-    ? { ...unbind(value as object) }
-    : value;
+  const isChildren = root === "children";
+  if (Array.isArray(value)) return value.flat(isChildren ? Infinity : 0);
+  return !isChildren && isPlainObject(value) ? unbind(value) : value;
 }
 
 /**
@@ -460,49 +443,37 @@ function readCollection(root: string, value: unknown): unknown {
  * custom elements are constructed directly.
  */
 function createElement(use: unknown, ns?: string | null): Element {
-  const { document, Element, customElements } = window;
-  const classList: string[] = [];
-  let tagName = "div";
-  let id: string | undefined;
-  let el: Element | undefined;
+  const { document, customElements } = window;
+  if (use instanceof window.Element) return use;
 
-  if (typeof use === "string") {
-    // Surrounding whitespace is not part of a tag or markup.
-    const source = use.trim();
-    if (HTML_RE.test(source)) {
-      // A template accepts any element, such as `<tr>`.
-      const template = document.createElement("template");
-      template.innerHTML = source;
-      const content = document.importNode(template.content, true);
-      el = content.firstElementChild ?? undefined;
-      el?.remove();
-    } else {
-      for (const item of source.match(PARSE_TAG_RE) ?? []) {
-        if (item[0] === ".") classList.push(item.slice(1));
-        else if (item[0] === "#") id = item.slice(1);
-        else tagName = item;
-      }
+  // Surrounding whitespace is not part of a tag or markup.
+  let source = typeof use === "string" ? use.trim() : "";
+  if (/[<\s]/.test(source)) {
+    // A template accepts any element, such as `<tr>`.
+    const template = document.createElement("template");
+    template.innerHTML = source;
+    const el = document.importNode(template.content, true).firstElementChild;
+    if (el) {
+      el.remove();
+      return el;
     }
-  } else if (use instanceof Element) {
-    el = use;
+    source = "";
   }
 
-  if (!el) {
-    const CustomElement = customElements?.get(tagName);
-    if (CustomElement) el = new CustomElement();
-    else {
-      // Resolve namespace: explicit > auto-detect from tag. XHTML is default.
-      const resolvedNs =
-        (ns !== XHTML_NS && ns) || NS_BY_TAG[tagName.toLowerCase()];
-      el = resolvedNs
-        ? document.createElementNS(resolvedNs, tagName)
-        : document.createElement(tagName);
-    }
+  const tagName = /^[^.#]+/.exec(source)?.[0] ?? "div";
+  const CustomElement = customElements?.get(tagName);
+  // Resolve namespace: explicit > auto-detect from tag. XHTML is default.
+  const resolvedNs =
+    (ns !== XHTML_NS && ns) || NS_BY_TAG[tagName.toLowerCase()];
+  const el = CustomElement
+    ? new CustomElement()
+    : resolvedNs
+      ? document.createElementNS(resolvedNs, tagName)
+      : document.createElement(tagName);
+  for (const [, mark, name] of source.matchAll(/([.#])([^.#]+)/g)) {
+    if (mark === "#") el.id = name;
+    else el.classList.add(name);
   }
-
-  if (id) el.id = id;
-  if (classList.length) updateClassList(el, classList);
-
   return el;
 }
 
@@ -512,37 +483,42 @@ function childNamespace(el: Element): string | null {
   return el.localName === "foreignObject" ? XHTML_NS : el.namespaceURI;
 }
 
+/** What is known about a config key, or a key of its map, once it was applied. */
+interface Applied {
+  /** Disposer of the binding of the key, if it has one. */
+  stop?: () => void;
+  /** The value that `updated` reports as the old one. */
+  value?: unknown;
+  /** Keys applied by a map (`attributes`, `style`, `dataset`), so keys it drops are cleared. */
+  keys?: string[];
+  /** Value of a property from before the first write, restored once when it is cleared. */
+  original?: unknown;
+  /** Whether the write added the attribute, which is removed again on clear. */
+  reflected?: boolean;
+}
+
 /**
- * Creates a DOM node from a configuration value; an array yields a flat list
- * of nodes, and a value that renders nothing yields `null`. Each element built
- * with bindings is pushed to `created`, so the caller can release the ones it
+ * Creates the DOM nodes of a configuration value; an array yields those of its
+ * items, and a value that renders nothing yields none. Each element built with
+ * bindings is pushed to `created`, so the caller can release the ones it
  * discards; a supplied `Node` is not, as it may be live elsewhere.
  */
-function createNode(
+function createNodes(
   context: object | void,
   config: unknown,
-  ns: string | null = null,
-  created?: Node[],
-): Node | Node[] | null {
-  if (config == null || typeof config === "boolean") {
-    return null;
-  }
+  ns: string | null,
+  created: Node[],
+): Node[] {
   const { document, Node } = window;
 
-  if (config instanceof Node) return config;
-  if (typeof config === "string" || typeof config === "number") {
-    return document.createTextNode(String(config));
-  }
-  if (Array.isArray(config)) {
-    // A fragment empties into its parent, so its children are diffed and mounted.
-    return config.flatMap((item) =>
-      item instanceof window.DocumentFragment
-        ? [...item.childNodes]
-        : (createNode(context, item, ns, created) ?? []),
-    );
-  }
-
-  if (!isPlainObjectOrArray(config)) return null;
+  if (Array.isArray(config))
+    return config.flatMap((item) => createNodes(context, item, ns, created));
+  // A fragment empties into its parent, so its children are diffed and mounted.
+  if (config instanceof Node)
+    return config.nodeType === 11 ? [...config.childNodes] : [config];
+  if (typeof config === "string" || typeof config === "number")
+    return [document.createTextNode(String(config))];
+  if (!isPlainObject(config)) return [];
 
   const {
     use,
@@ -552,71 +528,24 @@ function createNode(
     adoptedStyleSheets,
     on,
     ...rest
-  } = unbind(config as object);
+  } = unbind(config);
 
   const el = createElement(use || tagName, namespaceURI);
   ns = childNamespace(el);
 
-  const bindings = new Map<string, Array<() => void>>();
-  const prevValues = new Map<string, unknown>();
-  // Keys applied by each reactive map (`attributes`, `style`, `dataset`), so keys it drops are cleared.
-  const mapKeys = new Map<string, Set<string>>();
-  // Values of the written properties from before the write, restored once when a binding is cleared.
-  const originals = new Map<string, unknown>();
-  // Written properties whose write added an attribute, which is removed again on clear.
-  const reflected = new Set<string>();
-
-  // Releases all bindings; with `key`, only that one.
-  const dispose = (key?: string) => {
-    for (const [k, fns] of bindings) {
-      if (!key || k === key) {
-        for (const fn of fns) fn();
-        bindings.delete(k);
-      }
-    }
-  };
+  // The keys applied so far by property path (e.g. `"style.color"`), parents first.
+  const applied = new Map<string, Applied>();
 
   const state = stateOf(el);
-  created?.push(el);
+  created.push(el);
 
   // The node that holds the `children`.
-  let target: Node = el;
+  let target: Node = holderOf(el);
   if (shadowRootMode) {
     const root = el.attachShadow({ mode: shadowRootMode });
     target = state.shadow = root;
-    if (adoptedStyleSheets?.length)
-      root.adoptedStyleSheets = adoptedStyleSheets;
-  } else if (el instanceof window.HTMLTemplateElement) {
-    target = contentOf(el);
+    if (adoptedStyleSheets) root.adoptedStyleSheets = adoptedStyleSheets;
   }
-
-  let alive = true;
-
-  // A node removed from the tree may be inserted again later (e.g. a reused
-  // instance toggled in and out of a child list). Removal releases its
-  // bindings, so a genuine re-mount must rebuild them; otherwise the node
-  // would be inert. Skipped on the first mount, where bindings are already live.
-  // Runs before the user's listeners so their `mounted` handlers see the
-  // rebuilt state. The child cascade is handled by `fireMount`, which walks
-  // down after this hook has rebuilt the fresh children.
-  state.remount = () => {
-    if (alive) return;
-    alive = true;
-    // Static children are kept as they are now: building them again would repeat
-    // the listeners of a `use` element, find a fragment already emptied, and
-    // drop what was rendered into the element since.
-    if (rest.children != null && typeof rest.children !== "function")
-      rest.children = [...target.childNodes];
-    // The rebuild may create fresh children. Their `mounted` is only armed:
-    // no flush happens here, because this runs inside `fireMount`, whose
-    // cascade reaches them after this element's own handlers have run.
-    depth++;
-    try {
-      patchNode(rest);
-    } finally {
-      depth--;
-    }
-  };
 
   if (on) {
     const handlers = unbind(on);
@@ -630,7 +559,7 @@ function createNode(
               const stop = handler(e);
               if (typeof stop !== "function") return;
               // The handler may have removed the element itself, so `removed` already fired.
-              if (!state.mounted) stop();
+              if (state.phase !== Phase.Mounted) stop();
               else el.addEventListener("removed", () => stop(), { once: true });
             }
           : handler,
@@ -639,41 +568,40 @@ function createNode(
   }
 
   // Runs after the user's `removed` listeners, or silently for a node that is
-  // discarded without being inserted. The child cascade is handled by
-  // `unmountNode` and `destroyNode`, after this hook.
+  // discarded without being inserted.
   state.dispose = () => {
-    alive = false;
-    dispose();
+    for (const { stop } of applied.values()) stop?.();
+    // The node may be inserted again later (e.g. a reused instance toggled in
+    // and out of a child list), and would be inert without its bindings. They
+    // are rebuilt before the user's `mounted` listeners run, so those see the
+    // current state.
+    state.remount = () => {
+      // Static children are kept as they are now: building them again would repeat
+      // the listeners of a `use` element, find a fragment already emptied, and
+      // drop what was rendered into the element since.
+      if (rest.children != null && typeof rest.children !== "function")
+        rest.children = [...target.childNodes];
+      patchNode(rest);
+    };
   };
 
   // Re-runs the live bindings, optionally only those with the given property
-  // paths (e.g. `"style.color"`). Re-running keeps their creation order, which
-  // replacing them would break once signals trigger updates. A removed element
-  // holds no bindings, so it ignores the event.
+  // paths. Re-running keeps their creation order, which replacing them would
+  // break once signals trigger updates. A removed element holds no live
+  // bindings, so it ignores the event.
   el.addEventListener("refresh", (e) => {
     // A bubbling event of a descendant is not a request to this element.
     if (e.target !== el) return;
     const keys = (e as CustomEvent).detail;
-    for (const [key, fns] of [...bindings]) {
-      if (!keys || [keys].flat().includes(key))
-        for (const fn of fns) (fn as typeof fn & { [RUN]: () => void })[RUN]();
+    // Listed first, as a map that re-runs replaces the bindings of its keys.
+    const stops = [...applied].map(([key, { stop }]) => [key, stop] as const);
+    for (const [key, stop] of stops) {
+      if (!keys || [keys].flat().includes(key)) (stop as any)?.[RUN]();
     }
   });
 
-  // Applies a map value key by key; keys dropped since its last run are
-  // cleared, so a non-object value clears only what the map itself applied.
-  const patchMap = (value: unknown, subpath: string[], pathKey: string) => {
-    const map = isPlainObjectOrArray(value) ? unbind(value as object) : {};
-    const keys = new Set(Object.keys(map));
-    for (const k of mapKeys.get(pathKey) ?? []) {
-      if (!keys.has(k)) patchNode({ [k]: undefined }, subpath);
-    }
-    mapKeys.set(pathKey, keys);
-    patchNode(map, subpath);
-  };
-
   const patchNode = (
-    params: Record<PropertyKey, unknown>,
+    params: Record<string, unknown>,
     path: string[] = [],
   ): void => {
     const keys = Object.keys(params);
@@ -687,18 +615,20 @@ function createNode(
       const pathKey = subpath.join(".");
       const [root, prop] = subpath;
       const getter = params[key];
+      const isChildren = root === "children";
+      const isClass = root === "className" || root === "classList";
+      const isMap =
+        root === "attributes" || root === "style" || root === "dataset";
+      const last = getOrCreate(applied, pathKey, (): Applied => ({}));
 
-      const setter = (value: unknown) => {
+      const setter = (value: any) => {
+        const { style, dataset } = el as HTMLElement;
         let newValue: unknown;
         // Nothing is applied yet, so there is nothing to clear: the element
         // keeps the classes and child nodes it already has.
-        if (
-          value == null &&
-          !prevValues.has(pathKey) &&
-          (root === "children" || root === "className" || root === "classList")
-        )
+        if (value == null && !("value" in last) && (isChildren || isClass))
           return;
-        if (root === "children") {
+        if (isChildren) {
           // Fresh descendants arm their `mounted`; the build fires them top-down
           // at the outermost boundary instead of during creation (before their parent).
           build(context, () => {
@@ -706,28 +636,17 @@ function createNode(
             const added: Node[] = [];
             const removed: Node[] = [];
             try {
-              const newNodes = createNode(
-                context,
-                [value],
-                ns,
-                created,
-              ) as Node[];
+              const nodes = createNodes(context, value, ns, created);
               // The DOM may reject a node after others were placed, so from here
               // on there is something to clear.
-              prevValues.set(pathKey, prevValues.get(pathKey));
-              syncDOM(
-                target,
-                Array.from(target.childNodes),
-                newNodes,
-                added,
-                removed,
-              );
+              last.value ??= undefined;
+              syncDOM(target, nodes, added, removed);
             } finally {
               // The DOM may reject a node midway (one that contains the target),
               // after others were removed or inserted.
-              for (const node of removed) unmountNode(node);
+              for (const node of removed) release(node);
               for (const node of added) {
-                if (node.parentNode === target) armed.add(node);
+                if (node.parentNode === target) arm(node);
               }
               // syncDOM may keep an old node and drop a fresh one (structural
               // match), and a binding that throws aborts the build. A node that
@@ -735,26 +654,24 @@ function createNode(
               // bindings silently. Supplied nodes may be live elsewhere and are
               // left alone.
               for (const node of created) {
-                if (node.parentNode !== target) destroyNode(node);
+                if (node.parentNode !== target) release(node, true);
               }
             }
           });
-          newValue = keepSame(
-            prevValues.get(pathKey),
-            Array.from(target.childNodes),
-          );
-        } else if (root === "className" || root === "classList") {
-          newValue = keepSame(
-            prevValues.get(pathKey),
-            updateClassList(el, Array.isArray(value) ? value : [value]),
-          );
-        } else if (
-          root === "attributes" ||
-          root === "style" ||
-          root === "dataset"
-        ) {
-          const { style, dataset } = el as HTMLElement;
-          if (prop && (root === "attributes" || (style && dataset))) {
+          newValue = keepSame(last.value, [...target.childNodes]);
+        } else if (isClass) {
+          newValue = keepSame(last.value, updateClassList(el, [value].flat()));
+        } else if (isMap) {
+          if (!prop) {
+            // Keys dropped since the last run are cleared, so a non-object value
+            // clears only what the map itself applied.
+            const map = isPlainObject(value) ? unbind(value) : {};
+            for (const k of last.keys ?? []) {
+              if (!hasOwn(map, k)) patchNode({ [k]: undefined }, subpath);
+            }
+            last.keys = Object.keys(map);
+            patchNode(map, subpath);
+          } else if (root === "attributes" || (style && dataset)) {
             const str = value == null ? undefined : String(value);
             newValue = str;
             if (root === "attributes") {
@@ -768,45 +685,43 @@ function createNode(
               // go through the CSS API; an empty value removes the property.
               style.setProperty(prop, str ?? "");
             } else {
-              (style as unknown as Record<string, string>)[prop] = str ?? "";
+              (style as any)[prop] = str ?? "";
             }
-          } else {
-            patchMap(value, subpath, pathKey);
           }
           // Clearing the last style property, by key or by map, drops `style=""`.
           if (root === "style" && !style?.length) el.removeAttribute("style");
         } else {
-          const props = el as unknown as Record<PropertyKey, unknown>;
+          const props = el as any;
           const attr = ATTR_BY_PROP[key] ?? key.toLowerCase();
+          const isWritten = "original" in last;
           if (value != null) {
-            const isNew = !originals.has(key) && !el.hasAttribute(attr);
-            if (!originals.has(key)) originals.set(key, props[key]);
-            props[key] = value;
+            const hadAttr = isWritten || el.hasAttribute(attr);
+            if (!isWritten) last.original = props[key];
+            props[key] = newValue = value;
             // Checked after the write: an attribute that appears later is not ours.
-            if (isNew && el.hasAttribute(attr)) reflected.add(key);
-            newValue = value;
-          } else if (originals.has(key)) {
+            if (!hadAttr) last.reflected = el.hasAttribute(attr);
+          } else if (isWritten) {
             // Own properties are deleted; accessors (e.g. `textContent`, or a
             // custom element's whose getter returned `undefined`) are reset.
-            const original = originals.get(key);
-            originals.delete(key);
+            const { original, reflected } = last;
+            delete last.original;
+            delete last.reflected;
             // Removing the added attribute resets a native property. Writing the
             // original instead can throw (`maxLength` rejects its own default, -1)
             // or leave `title=""`, and the diff would then replace the element, as
             // a fresh one has no such attribute.
-            const isReflected = reflected.delete(key);
-            if (isReflected) el.removeAttribute(attr);
-            if (!isReflected || !Object.is(props[key], original)) {
+            if (reflected) el.removeAttribute(attr);
+            if (!reflected || !Object.is(props[key], original)) {
               if (original === undefined && hasOwn(props, key))
                 delete props[key];
               else props[key] = original;
               // A custom element may reflect the original too.
-              if (isReflected) el.removeAttribute(attr);
+              if (reflected) el.removeAttribute(attr);
             }
           }
         }
 
-        const oldValue = prevValues.get(pathKey);
+        const oldValue = last.value;
         if (oldValue !== undefined && !Object.is(newValue, oldValue)) {
           dispatchEvent(el, "updated", {
             property: pathKey,
@@ -814,22 +729,20 @@ function createNode(
             newValue,
           });
         }
-        prevValues.set(pathKey, newValue);
+        last.value = newValue;
       };
 
-      dispose(pathKey);
+      last.stop?.();
       if (typeof getter === "function") {
-        getOrCreate(bindings, pathKey, () => []).push(
-          effect.call(
-            context,
-            () => {
-              const value = getter.call(el);
-              return !path.length && COLLECTION_RE.test(key)
-                ? readCollection(key, value)
-                : value;
-            },
-            setter,
-          ),
+        last.stop = effect.call(
+          context,
+          () => {
+            const value = getter.call(el);
+            return isChildren || isClass || isMap
+              ? readCollection(root, value)
+              : value;
+          },
+          setter,
         );
       } else if (path.length || getter != null) {
         // A nullish config key is not written, while a nullish map entry clears its key.
@@ -840,40 +753,18 @@ function createNode(
 
   patchNode(rest);
 
-  return el;
+  return [el];
 }
 
 /**
  * Checks whether two nodes are structurally equal, unless only the new one was
- * built by `createNode`: the old one lacks its listeners and bindings.
+ * built by `createNodes`: the old one lacks its listeners and bindings.
  */
 function isEqual(oldNode: StatefulNode, newNode: StatefulNode): boolean {
   return (
-    (!newNode[STATE]?.dispose || !!oldNode[STATE]?.dispose) &&
-    oldNode.isEqualNode(newNode)
-  );
-}
-
-/**
- * Checks whether an old child can stand in for a desired node: the same node,
- * or a structurally equal one, provided the new list does not itself contain
- * the old child (so it is not taken from the entry that reuses it) and the
- * desired node is not already a child (so it keeps its own place). Equal-looking
- * siblings are interchangeable, so a node that must stay distinct needs a
- * distinguishing attribute; `isEqualNode` ignores shadow roots, so shadow
- * content does not tell nodes apart.
- */
-function isSame(
-  parent: Node,
-  oldNode: Node,
-  newNode: Node,
-  reused: Set<Node>,
-): boolean {
-  return (
     oldNode === newNode ||
-    (!reused.has(oldNode) &&
-      newNode.parentNode !== parent &&
-      isEqual(oldNode, newNode))
+    ((!newNode[STATE]?.dispose || !!oldNode[STATE]?.dispose) &&
+      oldNode.isEqualNode(newNode))
   );
 }
 
@@ -881,114 +772,102 @@ function isSame(
  * Returns a key that equal nodes share (the sorted parts of their markup, or
  * their type and text), so old candidates are found by lookup instead of by
  * comparing every pair. Sorting ignores the attribute order, which differs when
- * a binding adds an attribute late. Unequal nodes may share a key, so
- * candidates are still compared.
+ * a binding adds an attribute late, and the content of a `template` is left
+ * out, as `isEqualNode` ignores it. Unequal nodes may share a key, so candidates
+ * are still compared.
  */
 function keyOf(node: Node): string {
   // Only elements have `outerHTML`; markup never starts like a text key.
   return (
-    (node as Element).outerHTML?.split(/[\s>]/u).sort().join(" ") ??
-    `${node.nodeType}:${node.nodeValue}`
+    (node as Element).outerHTML
+      ?.replace(/<template[^]*<\/template>/, "")
+      .split(/[\s>]/)
+      .sort()
+      .join(" ") ?? `${node.nodeType}:${node.nodeValue}`
   );
 }
 
 /**
- * Inserts or moves a child. A move within the parent uses `moveBefore` where
- * the browser has it, which keeps the node's focus, animations, and the like;
- * it can reject a node that comes from elsewhere.
- */
-function insert(parent: Node, node: Node, ref: Node | null): void {
-  const target = parent as Node & {
-    moveBefore?: (node: Node, ref: Node | null) => void;
-  };
-  if (target.moveBefore && node.parentNode === parent)
-    target.moveBefore(node, ref);
-  else parent.insertBefore(node, ref);
-}
-
-/**
- * Synchronizes a parent node's children by diffing old and new node lists.
- * Collects the nodes to insert in `added` and the removed ones in `removed`,
+ * Makes `newList` the children of `parent`. Each desired node that is already a
+ * child is reused, and another one is replaced by an equal child that
+ * the new list does not itself contain. Equal-looking siblings are
+ * interchangeable, so a node that must stay distinct needs a distinguishing
+ * attribute; `isEqualNode` ignores shadow roots, so shadow content does not
+ * tell nodes apart.
+ *
+ * Collects the inserted nodes in `added` and the removed ones in `removed`,
  * which stay valid when the DOM rejects a node.
  */
 function syncDOM(
-  parent: Node,
-  oldList: (Node | null)[],
+  parent: Node & { moveBefore?: (node: Node, ref: Node | null) => void },
   newList: Node[],
   added: Node[],
   removed: Node[],
 ): void {
-  let oldStart = 0;
-  let newStart = 0;
-  let oldEnd = oldList.length - 1;
-  let newEnd = newList.length - 1;
+  const oldList: Node[] = [...parent.childNodes];
   const reused = new Set(newList);
+  const isSame = (oldNode: Node, newNode: Node) =>
+    oldNode === newNode ||
+    (!reused.has(oldNode) &&
+      newNode.parentNode !== parent &&
+      isEqual(oldNode, newNode));
 
+  // Nodes that match at either end keep their place, so one that is dropped or
+  // added between them does not shift equal siblings, and most updates need no
+  // lookup.
+  let start = 0;
+  let oldEnd = oldList.length;
+  let newEnd = newList.length;
   while (
-    oldStart <= oldEnd &&
-    newStart <= newEnd &&
-    isSame(parent, oldList[oldStart]!, newList[newStart], reused)
-  ) {
-    oldStart++;
-    newStart++;
-  }
-
+    start < oldEnd &&
+    start < newEnd &&
+    isSame(oldList[start], newList[start])
+  )
+    start++;
   while (
-    oldStart <= oldEnd &&
-    newStart <= newEnd &&
-    isSame(parent, oldList[oldEnd]!, newList[newEnd], reused)
+    start < oldEnd &&
+    start < newEnd &&
+    isSame(oldList[oldEnd - 1], newList[newEnd - 1])
   ) {
     oldEnd--;
     newEnd--;
   }
 
-  // Diff remaining nodes. Old nodes that the new list reuses are indexed by
-  // identity, the others by key, in list order; a matched one is cleared from
-  // `oldList`, so what is left is removed. Keys are serialized markup, so none
-  // are computed when one side is empty, as on a first render, an append, or
-  // a clear.
-  const index = new Map<string, number[]>();
-  const positions = new Map<Node, number>();
-  for (let j = oldStart; newStart <= newEnd && j <= oldEnd; j++) {
-    const node = oldList[j]!;
-    if (reused.has(node)) positions.set(node, j);
-    else getOrCreate(index, keyOf(node), () => []).push(j);
+  const unused = new Set(oldList.slice(start, oldEnd));
+  // Old nodes that the new list reuses are indexed by identity, the others by
+  // key, in list order. Keys are serialized markup, so none are computed when
+  // one side is empty, as on a first render or a clear.
+  const index = new Map<Node | string, Node[]>();
+  if (start < newEnd) {
+    for (const node of unused)
+      getOrCreate(index, reused.has(node) ? node : keyOf(node), () => []).push(
+        node,
+      );
   }
-  const next: Node[] = [];
-
-  for (let i = newStart; i <= newEnd; i++) {
-    const newNode = newList[i];
-    let existing: Node | null = null;
-
-    const j = positions.get(newNode);
-    if (j !== undefined) {
-      existing = newNode;
-      oldList[j] = null;
-    }
-    // Otherwise take the first unused old node with the same key that is equal.
+  const next = newList.map((newNode, i) => {
+    if (i < start) return oldList[i];
+    if (i >= newEnd) return oldList[i - newEnd + oldEnd];
     const candidates =
-      existing || !index.size ? undefined : index.get(keyOf(newNode));
-    const at =
-      candidates?.findIndex((k) => isEqual(oldList[k]!, newNode)) ?? -1;
-    if (at >= 0) {
-      const [k] = candidates!.splice(at, 1);
-      existing = oldList[k];
-      oldList[k] = null;
-    }
-    if (!existing) added.push((existing = newNode));
-    next.push(existing);
-  }
+      (index.get(newNode) ?? (index.size && index.get(keyOf(newNode)))) || [];
+    const at = candidates.findIndex((node) => isEqual(node, newNode));
+    const node = at < 0 ? newNode : candidates.splice(at, 1)[0];
+    if (!unused.delete(node)) added.push(node);
+    return node;
+  });
 
-  for (let i = oldStart; i <= oldEnd; i++) {
-    const node = oldList[i];
-    if (node) removed.push(parent.removeChild(node));
-  }
+  for (const node of unused) removed.push(parent.removeChild(node));
 
   // Placed after the removals, so a kept node is not moved around one that goes.
-  let prev = oldStart > 0 ? oldList[oldStart - 1] : null;
+  let prev: Node | undefined;
   for (const node of next) {
-    const target = prev ? prev.nextSibling : parent.firstChild;
-    if (node !== target) insert(parent, node, target);
+    const ref = prev ? prev.nextSibling : parent.firstChild;
+    if (node !== ref) {
+      // A move keeps the node's focus, animations, and the like where the browser
+      // has `moveBefore`, which can reject a node that comes from elsewhere.
+      if (parent.moveBefore && node.parentNode === parent)
+        parent.moveBefore(node, ref);
+      else parent.insertBefore(node, ref);
+    }
     prev = node;
   }
 }
@@ -1090,41 +969,32 @@ export function render(
 ): Node | Node[] | null {
   return build(this, () => {
     const { document, DocumentFragment, Element, ShadowRoot } = window;
-    const found =
-      typeof target === "string" ? document.querySelector(target) : target;
-    const parent =
-      found instanceof window.HTMLTemplateElement ? contentOf(found) : found;
+    const parent = holderOf(
+      typeof target === "string" ? document.querySelector(target) : target,
+    );
     const ns = parent instanceof Element ? childNamespace(parent) : null;
     const created: Node[] = [];
     const appended: Node[] = [];
     try {
-      const el = createNode(this, config, ns, created);
-      if (el && parent) {
+      const nodes = createNodes(this, config, ns, created);
+      if (parent) {
         // A closed root is hidden from its host, so the lifecycle cascade needs it recorded.
         if (parent instanceof ShadowRoot) stateOf(parent.host).shadow = parent;
-        // Arm the root(s); the build fires the whole tree top-down. A fragment
-        // empties into the parent, so its children are the roots.
-        const nodes = Array.isArray(el)
-          ? el
-          : el instanceof DocumentFragment
-            ? [...el.childNodes]
-            : [el];
         for (const node of nodes) {
           const isNew = node.parentNode !== parent;
           parent.appendChild(node);
           if (isNew) appended.push(node);
-          armed.add(node);
         }
+        // Arm the root(s); the build fires the whole tree top-down.
+        nodes.forEach(arm);
       }
-      return el;
+      if (Array.isArray(config)) return nodes;
+      return config instanceof DocumentFragment ? config : (nodes[0] ?? null);
     } catch (e) {
       // The caller gets no nodes to remove, so the bindings built before a
       // throwing binding or a target that rejects a node must not stay live.
-      created.forEach(destroyNode);
-      for (const node of appended) {
-        armed.delete(node);
-        parent!.removeChild(node);
-      }
+      for (const node of created) release(node, true);
+      for (const node of appended) parent!.removeChild(node);
       throw e;
     }
   });

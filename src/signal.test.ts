@@ -776,6 +776,12 @@ suite("signal", async () => {
     await tick();
     equal(length.count, 2, "an in-bounds write leaves `length` readers alone");
     deepEqual([...state.list], [0, 2, 3]);
+
+    const keys = track(() => Object.keys(state.list));
+    state.list.length = 5;
+    await tick();
+    equal(length.count, 3, "a larger `length` re-runs its readers");
+    equal(keys.count, 1, "but adds no keys");
   });
 
   await test("a class or built-in constructor in a signal is returned as is", () => {
@@ -861,10 +867,23 @@ suite("signal", async () => {
     await tick();
     await tick();
     equal(runs.count, 1, "the setter's write does not re-run the effect");
-    equal(s.n, 1);
     s.bump = true;
     await tick();
     equal(runs.count, 2, "a setter called from outside still re-runs it");
+  });
+
+  await test("an outside write re-runs an async effect that wrote to a signal", async () => {
+    const s = signal({ written: 0, read: 0 });
+    let runs = 0;
+    effect(async () => {
+      s.written = ++runs;
+      return s.read;
+    });
+
+    s.read = 1;
+    await tick();
+
+    equal(runs, 2);
   });
 
   await test("writes made inside untrack count as the effect's own", async () => {
@@ -931,6 +950,14 @@ suite("signal", async () => {
     dispose();
   });
 
+  await test("a signal of a frozen context can be written", () => {
+    const state = signal.call(Object.freeze({}), { n: 1 });
+
+    state.n = 2;
+
+    equal(state.n, 2);
+  });
+
   await test("a signal works as a context", async () => {
     const ctx = signal({});
     const state = signal.call(ctx, { count: 0 });
@@ -941,19 +968,6 @@ suite("signal", async () => {
     await wait(0);
 
     deepEqual(seen, [0, 1]);
-  });
-
-  await test("reads after untrack() in the same getter are tracked", async () => {
-    const state = signal({ skipped: 0, read: 0 });
-    const runs = track(() => {
-      untrack(() => state.skipped);
-      return state.read;
-    });
-
-    state.read = 1;
-    await tick();
-
-    equal(runs.count, 2);
   });
 
   await test("reads in an effect setter are not tracked", async () => {

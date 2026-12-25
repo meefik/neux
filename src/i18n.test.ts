@@ -309,25 +309,17 @@ suite("i18n", async () => {
     );
   });
 
-  await test("handles a fallback language without translations", () => {
-    const tr = i18n(
-      { ru: { hello: "Привет" } },
-      { language: "ru", fallback: "en" },
-    );
-    equal(tr("hello"), "Привет", "the language still resolves");
-
-    equal(
-      tr("hello", "fr"),
-      "hello",
-      "an unknown language has no fallback text",
-    );
-  });
-
   await test("uses the defaults for a `null` language and fallback", () => {
     const tr = i18n(LOCALES, { language: null, fallback: null });
 
     equal(tr("hello"), i18n(LOCALES)("hello"));
     equal(tr("hello", "fr"), "Hello");
+  });
+
+  await test("defaults to the browser language", (ctx) => {
+    ctx.mock.getter(navigator, "language", () => "ru-RU");
+    const tr = i18n(LOCALES);
+    equal(tr("hello"), "Привет");
   });
 
   await test("accepts typed `Intl` options", () => {

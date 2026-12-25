@@ -23,12 +23,8 @@ interface Runtime {
   active?: Effect | null;
   /** The effect whose getter is running a signal setter or `untrack()`, so writes made there count as that effect's own. */
   writer?: Effect | null;
-  /**
-   * Keys written since the last trigger, per object, each with the effect that
-   * wrote it (`null` for a write outside an effect getter, or by several
-   * writers); unset when no trigger is scheduled.
-   */
-  pending?: Map<Meta, Map<PropertyKey, Effect | null>> | null;
+  /** Effects to re-run on the next trigger; unset when none is scheduled. */
+  pending?: Set<Effect> | null;
 }
 
 /** Context object that carries runtime metadata keyed by `RUNTIME_KEY`. */
@@ -37,29 +33,17 @@ type Context = Record<PropertyKey, Runtime>;
 /** The effects subscribed to each key of an object. */
 type Deps = Map<PropertyKey, Set<Effect>>;
 
-/** A reactive effect function that carries its subscriptions. */
-type Effect = (() => void) & {
+/** A reactive effect and its subscriptions. */
+interface Effect {
   subs: Set<[Deps, PropertyKey]>;
   /** Creation order; an effect is always created after the one whose run created it. */
   id: number;
-  /** Disposes the effect for good, so a re-run request no longer revives it. */
-  dispose: () => void;
-};
-
-/** Reactive state of a wrapped object. */
-interface Meta {
-  /** The context whose effects track the object. */
-  ctx: Context;
-  deps: Deps;
-  /** The one proxy of the object. */
-  proxy: Record<PropertyKey, unknown>;
-  /** The function bound to the proxy for each method read from it. */
-  methods?: WeakMap<object, unknown>;
+  /** Re-runs the effect; an error disposes it and is reported, so the caller keeps running. */
+  run: () => void;
 }
 
-const META = new WeakMap<object, Meta>();
-/** Functions that a proxy bound; one stored back in a signal is not bound again, so it keeps its identity. */
-const BOUND = new WeakSet<object>();
+/** The one proxy of each wrapped object. */
+const PROXIES = new WeakMap<object, Record<PropertyKey, unknown>>();
 const RUNTIME_KEY: unique symbol = Symbol();
 /** Dependency key for the set of an object's own keys. */
 const ITERATE: unique symbol = Symbol();
@@ -76,60 +60,31 @@ function isClass(fn: Function): boolean {
   return Object.getOwnPropertyDescriptor(fn, "prototype")?.writable === false;
 }
 
-/** Registers the current active effect as a subscriber of `key` of the object. */
-function track(meta: Meta, key: PropertyKey): void {
-  const active = meta.ctx[RUNTIME_KEY]?.active;
-  if (!active) return;
-  const subs = getOrCreate(meta.deps, key, () => new Set<Effect>());
-  // Record the subscription once per run; a repeated read adds nothing.
-  if (subs.has(active)) return;
-  subs.add(active);
-  active.subs.add([meta.deps, key]);
-}
-
-/** Queues `key` of the object for the context's next trigger, one timer per context. */
-function schedule(meta: Meta, key: PropertyKey): void {
-  const runtime = meta.ctx[RUNTIME_KEY];
-  // A key nothing subscribes to has no effect to re-run; one that subscribes
-  // later reads the written value.
-  if (!runtime || !meta.deps.has(key)) return;
-  if (!runtime.pending) {
-    runtime.pending = new Map();
-    setTimeout(trigger, 0, runtime);
-  }
-  const keys = getOrCreate(runtime.pending, meta, () => new Map());
-  // The writing effect is kept only while it is the key's sole writer.
-  const writer = runtime.active ?? runtime.writer ?? null;
-  keys.set(key, keys.has(key) && keys.get(key) !== writer ? null : writer);
-}
-
-/** Runs each effect subscribed to a written key once, however many keys it reads. */
+/** Runs the effects queued by the writes since the last trigger, each once. */
 function trigger(runtime: Runtime): void {
-  const batch = runtime.pending!;
+  const effects = [...runtime.pending!];
   // Writes made while the effects run start the next batch.
   runtime.pending = null;
-  const effects = new Set<Effect>();
-  for (const [meta, keys] of batch) {
-    for (const [key, writer] of keys) {
-      // An effect is not re-run by its own writes, such as the `length` that
-      // `push()` reads and then writes.
-      for (const eff of meta.deps.get(key) ?? []) {
-        if (eff !== writer) effects.add(eff);
-      }
-    }
-  }
   // Creation order runs an outer effect before the ones it created, so it can
   // dispose them before they re-run against state they no longer fit.
-  for (const eff of [...effects].sort((a, b) => a.id - b.id)) rerun(eff);
+  for (const eff of effects.sort((a, b) => a.id - b.id)) eff.run();
 }
 
-/** Re-runs an effect; an error disposes it and is reported, so the caller keeps running. */
-function rerun(eff: Effect): void {
+/** Runs `fn` with the given tracking state, then restores the caller's. */
+function runAs<T>(
+  runtime: Runtime,
+  active: Runtime["active"],
+  writer: Runtime["writer"],
+  fn: () => T,
+): T {
+  const { active: outer, writer: outerWriter } = runtime;
+  runtime.active = active;
+  runtime.writer = writer;
   try {
-    eff();
-  } catch (e) {
-    eff.dispose();
-    report(e);
+    return fn();
+  } finally {
+    runtime.active = outer;
+    runtime.writer = outerWriter;
   }
 }
 
@@ -167,18 +122,45 @@ function unsubscribe(eff: Effect): void {
  */
 function wrap(
   data: Record<PropertyKey, unknown>,
-  ctx: Record<PropertyKey, any>,
+  ctx: Context,
 ): Record<PropertyKey, unknown> {
   if (data[RAW_KEY]) return data;
-  const known = META.get(data);
-  if (known) return known.proxy;
-  const meta = { ctx, deps: new Map() } as Meta;
-  META.set(data, meta);
+  const known = PROXIES.get(data);
+  if (known) return known;
+  const deps: Deps = new Map();
+  /** The function bound to the proxy for each method read from it. */
+  let methods: WeakMap<object, unknown> | undefined;
 
-  meta.proxy = new Proxy(data, {
+  /** Subscribes the running effect to `key`. */
+  const track = (key: PropertyKey) => {
+    const active = ctx[RUNTIME_KEY]?.active;
+    if (!active) return;
+    const subs = getOrCreate(deps, key, () => new Set<Effect>());
+    // Record the subscription once per run; a repeated read adds nothing.
+    if (subs.has(active)) return;
+    subs.add(active);
+    active.subs.add([deps, key]);
+  };
+
+  /** Queues the effects subscribed to `key`, one timer per context. */
+  const schedule = (key: PropertyKey) => {
+    const runtime = ctx[RUNTIME_KEY];
+    for (const eff of deps.get(key) ?? []) {
+      // An effect is not re-run by its own writes, such as the `length` that
+      // `push()` reads and then writes.
+      if (eff === (runtime.active ?? runtime.writer)) continue;
+      if (!runtime.pending) {
+        runtime.pending = new Set();
+        setTimeout(trigger, 0, runtime);
+      }
+      runtime.pending.add(eff);
+    }
+  };
+
+  const proxy = new Proxy(data, {
     get(obj, prop, recv) {
       if (prop === RAW_KEY) return obj;
-      track(meta, prop);
+      track(prop);
       const val = Reflect.get(obj, prop, recv);
       const isFn = typeof val === "function";
       // Checked by prototype, so a plain object with its own `constructor` key is wrapped too.
@@ -187,27 +169,26 @@ function wrap(
       // An own getter computes its value on every read, so it is never cached or
       // wrapped. Inherited ones are not checked: class instances are unsupported.
       if (
-        (isFn || proto === Object.prototype || proto === Array.prototype) &&
-        !Object.getOwnPropertyDescriptor(obj, prop)?.get
-      ) {
-        if (!isFn) return wrap(val as Record<PropertyKey, unknown>, ctx);
-        if (BOUND.has(val) || isClass(val)) return val;
-        return getOrCreate((meta.methods ||= new WeakMap()), val, () => {
-          const bound = val.bind(recv);
-          BOUND.add(bound);
-          return bound;
-        });
-      }
-      return val;
+        !(isFn || proto === Object.prototype || proto === Array.prototype) ||
+        Object.getOwnPropertyDescriptor(obj, prop)?.get
+      )
+        return val;
+      if (!isFn) return wrap(val as Record<PropertyKey, unknown>, ctx);
+      if ((val as any)[RAW_KEY] || isClass(val)) return val;
+      return getOrCreate((methods ||= new WeakMap()), val, () => {
+        const bound = val.bind(recv);
+        // Stored back in a signal, it is not bound again, so it keeps its identity.
+        return (bound[RAW_KEY] = bound);
+      });
     },
 
     has(obj, prop) {
-      track(meta, prop);
-      return Reflect.has(obj, prop);
+      track(prop);
+      return prop in obj;
     },
 
     ownKeys(obj) {
-      track(meta, ITERATE);
+      track(ITERATE);
       return Reflect.ownKeys(obj);
     },
 
@@ -215,8 +196,8 @@ function wrap(
     // tracks the set of keys: tracking `prop` would re-run the latter on every
     // value change.
     getOwnPropertyDescriptor(obj, prop) {
-      track(meta, ITERATE);
-      return Reflect.getOwnPropertyDescriptor(obj, prop);
+      track(ITERATE);
+      return Object.getOwnPropertyDescriptor(obj, prop);
     },
 
     set(obj, prop, value, recv) {
@@ -225,30 +206,17 @@ function wrap(
       const val = Object.getOwnPropertyDescriptor(obj, prop)?.set
         ? value
         : unwrap(value);
+      const had = hasOwn(obj, prop);
+      const oldLength = Array.isArray(obj) && obj.length;
+      let old: unknown;
       // Reads made by a getter or setter do not subscribe the writing effect,
       // but writes made by a setter still count as its own.
-      const runtime = ctx[RUNTIME_KEY];
-      const active = runtime?.active;
-      const writer = runtime?.writer;
-      if (active) {
-        runtime.active = null;
-        runtime.writer = active;
-      }
-      const isArray = Array.isArray(obj);
-      const oldLength = isArray ? obj.length : 0;
-      let had: boolean;
-      let old: unknown;
-      let ok: boolean;
-      try {
-        had = hasOwn(obj, prop);
-        old = (obj as Record<PropertyKey, unknown>)[prop];
-        ok = Reflect.set(obj, prop, val, recv);
-      } finally {
-        if (active) {
-          runtime.active = active;
-          runtime.writer = writer;
-        }
-      }
+      // A context that no effect uses has no runtime yet, and may be frozen.
+      const runtime = ctx[RUNTIME_KEY] ?? {};
+      const ok = runAs(runtime, null, runtime.active ?? runtime.writer, () => {
+        old = obj[prop];
+        return Reflect.set(obj, prop, val, recv);
+      });
       // A rejected write (e.g. to a getter-only property) changes nothing.
       if (ok) {
         // Both are unwrapped, as a list built from signal items, such as by
@@ -257,25 +225,22 @@ function wrap(
           !had ||
           !(
             Object.is(unwrap(old), unwrap(val)) ||
-            (BOUND.has(val as object) &&
-              meta.methods?.get(old as object) === val)
+            (val && methods?.get(old as object) === val)
           )
         )
-          schedule(meta, prop);
-        if (!had) schedule(meta, ITERATE);
+          schedule(prop);
+        if (!had) schedule(ITERATE);
         // An index written past the end grows the array without a `length` write.
-        if (isArray && obj.length !== oldLength) schedule(meta, "length");
-        // A shorter array drops its tail: notify readers of the dropped indices and of the keys.
-        if (isArray && prop === "length" && (val as number) < oldLength) {
-          for (const k of meta.deps.keys()) {
-            if (
-              typeof k === "string" &&
-              String(+k) === k &&
-              +k >= (val as number)
-            )
-              schedule(meta, k);
+        if (oldLength !== false && obj.length !== oldLength) {
+          schedule("length");
+          // A shorter array drops its tail: notify readers of the dropped indices and of the keys.
+          if (obj.length < oldLength) {
+            for (const k of deps.keys()) {
+              if (typeof k === "string" && String(+k) === k && +k >= val)
+                schedule(k);
+            }
+            schedule(ITERATE);
           }
-          schedule(meta, ITERATE);
         }
       }
       return ok;
@@ -285,13 +250,14 @@ function wrap(
       const had = hasOwn(obj, prop);
       const ok = Reflect.deleteProperty(obj, prop);
       if (ok && had) {
-        schedule(meta, prop);
-        schedule(meta, ITERATE);
+        schedule(prop);
+        schedule(ITERATE);
       }
       return ok;
     },
   });
-  return meta.proxy;
+  PROXIES.set(data, proxy);
+  return proxy;
 }
 
 /**
@@ -401,16 +367,8 @@ export function signal<
  */
 export function untrack<T = any>(this: object | void, fn: () => T): T {
   const runtime = getRuntime(this);
-  const { active, writer } = runtime;
-  runtime.active = null;
   // Writes made inside still count as the running effect's own.
-  if (active) runtime.writer = active;
-  try {
-    return fn();
-  } finally {
-    runtime.active = active;
-    runtime.writer = writer;
-  }
+  return runAs(runtime, null, runtime.active ?? runtime.writer, fn);
 }
 
 /**
@@ -471,8 +429,8 @@ export function effect(
   setter?: (value: any) => void,
 ): () => void {
   const runtime = getRuntime(this);
+  // The number of the current run; negative once disposed.
   let run = 0;
-  let disposed = false;
 
   const set = (v: any) => {
     try {
@@ -482,48 +440,51 @@ export function effect(
     }
   };
 
-  const eff: Effect = () => {
+  const dispose = () => {
+    run = -1;
+    unsubscribe(eff);
+  };
+
+  const execute = () => {
     // A disposed effect can still be queued in a trigger's snapshot; it must not re-subscribe.
-    if (disposed) return;
+    if (run < 0) return;
     const id = ++run;
+    unsubscribe(eff);
     // An effect created inside another effect's getter, `untrack()`, or a
     // signal setter tracks its own reads, and its writes, including its
-    // setter's, are not the caller's; then it restores the caller's tracking.
-    const { active: outer, writer } = runtime;
-    unsubscribe(eff);
-    runtime.active = eff;
-    runtime.writer = null;
-    try {
-      const value = getter();
-      runtime.active = null;
-      // A pending promise is dropped once the effect re-runs or is disposed.
-      // A rejection is reported, and the effect keeps running.
-      if (value instanceof Promise)
-        value.then(
-          (v) => !disposed && id === run && set(v),
-          (e) => !disposed && id === run && report(e),
-        );
-      else if (setter) set(value);
-    } finally {
-      runtime.active = outer;
-      runtime.writer = writer;
-      // Disposed during its own run, the effect drops the reads it tracked after that.
-      if (disposed) unsubscribe(eff);
-    }
+    // setter's, are not the caller's.
+    const value = runAs(runtime, eff, null, getter);
+    // Disposed during its own run, the effect drops the reads it tracked after that.
+    if (run < 0) unsubscribe(eff);
+    // A pending promise is dropped once the effect re-runs or is disposed.
+    // A rejection is reported, and the effect keeps running.
+    if (value instanceof Promise)
+      value.then(
+        (v) => id === run && set(v),
+        (e) => id === run && report(e),
+      );
+    else runAs(runtime, null, null, () => set(value));
   };
-  const dispose = () => {
-    disposed = true;
-    unsubscribe(eff);
+
+  const eff: Effect = {
+    subs: new Set(),
+    id: nextEffectId++,
+    run() {
+      try {
+        execute();
+      } catch (e) {
+        dispose();
+        report(e);
+      }
+    },
   };
-  eff.subs = new Set();
-  eff.id = nextEffectId++;
-  eff.dispose = dispose;
+
   try {
-    eff();
+    execute();
   } catch (e) {
     // The caller gets no disposer, so a failed first run must not stay subscribed.
     dispose();
     throw e;
   }
-  return Object.assign(dispose, { [RUN]: () => rerun(eff) });
+  return Object.assign(dispose, { [RUN]: eff.run });
 }

@@ -34,7 +34,7 @@ export interface Translator {
 }
 
 /** Reads an own property of an object; inherited keys such as `toString` are not translations. */
-function own(obj: any, key: string): any {
+function own(obj: any, key = ""): any {
   return obj && typeof obj === "object" && hasOwn(obj, key)
     ? obj[key]
     : undefined;
@@ -62,31 +62,19 @@ function formatLang(tag: string): string {
   return m ? m.slice(1).join("") : "en";
 }
 
-/** Looks up a translation by dot-separated path or flat key from a locale map; a key naming a nested group is not a translation. */
-function resolve(
-  locales: Record<string, any>,
-  key: string,
-  lang: string,
-): unknown {
-  const map = own(locales, lang);
-  const text = map && (own(map, key) ?? key.split(".").reduce(own, map));
+/** Looks up a translation by dot-separated path or flat key in a locale; a key naming a nested group is not a translation. */
+function resolve(locale: any, key: string): unknown {
+  const text = own(locale, key) ?? key.split(".").reduce(own, locale);
   return typeof text === "object" ? undefined : text;
 }
 
 /** Replaces `%{key}` placeholders with own values from data; missing keys (including inherited ones such as `toString`) and `null` or `undefined` values are left as is. */
-function fill(
-  text: string,
-  lang: string,
-  data?: Record<string, unknown>,
-): string {
-  return data
-    ? text.replace(/%\{([^}]+)\}/g, (_, k) => {
-        const v = own(data, k);
-        const [val, opts] = Array.isArray(v) ? v : [v];
-        const out = val?.toLocaleString?.(lang, opts ?? undefined) ?? val;
-        return out == null ? `%{${k}}` : String(out);
-      })
-    : text;
+function fill(text: string, lang: string, data: unknown): string {
+  return text.replace(/%\{([^}]+)\}/g, (placeholder, k) => {
+    const [val, opts] = [own(data, k)].flat();
+    const out = val?.toLocaleString?.(lang, opts ?? undefined) ?? val;
+    return out == null ? placeholder : String(out);
+  });
 }
 
 /**
@@ -177,7 +165,7 @@ export function i18n(
 
   // The fallback locale and language, resolved once; an unparseable one
   // (no language) formats as `en`.
-  const fallbackKey = find(fallback) ?? "";
+  const fallbackKey = find(fallback);
   const fallbackLang = formatLang(fallback);
   const missing = new Set<string>();
   return (keyOrValue, dataOrLang, lang) => {
@@ -188,33 +176,27 @@ export function i18n(
       undefined) as Record<string, unknown> | undefined;
     const matched = find(curLang);
     // Translations come from the matched locale; formatting keeps the script and region.
-    const effectiveLang = matched ? formatLang(curLang) : fallbackLang;
+    let usedLang = matched ? formatLang(curLang) : fallbackLang;
 
     if (typeof keyOrValue === "string") {
-      // A key found only in the fallback also formats as the fallback.
-      let text = matched ? resolve(locales, keyOrValue, matched) : undefined;
-      let usedLang = effectiveLang;
+      let text = resolve(own(locales, matched), keyOrValue);
       if (text === undefined) {
-        text = resolve(locales, keyOrValue, fallbackKey);
+        // A key found only in the fallback also formats as the fallback.
+        text = resolve(own(locales, fallbackKey), keyOrValue);
         usedLang = fallbackLang;
       }
       if (text === undefined) {
         // Report each missing key once per locale, so a re-running effect does not repeat it.
         // The locale that lacks the key is the matched one, or the requested language when none matched.
-        const reportLang = matched ?? (norm(curLang) || curLang);
-        const id = `${reportLang}\0${keyOrValue}`;
-        if (!missing.has(id)) {
-          missing.add(id);
-          report(
-            new Error(
-              `i18n: no translation for "${keyOrValue}" in "${reportLang}"`,
-            ),
-          );
+        const message = `i18n: no translation for "${keyOrValue}" in "${matched ?? norm(curLang)}"`;
+        if (!missing.has(message)) {
+          missing.add(message);
+          report(new Error(message));
         }
       }
       return fill(String(text ?? keyOrValue), usedLang, data);
     }
 
-    return keyOrValue.toLocaleString(effectiveLang, data);
+    return keyOrValue.toLocaleString(usedLang, data);
   };
 }
