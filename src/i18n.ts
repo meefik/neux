@@ -23,7 +23,12 @@ export interface Translator {
    */
   (
     keyOrValue: string | number | Date,
-    dataOrLang?: Record<string, unknown> | string | null,
+    dataOrLang?:
+      | Record<string, unknown>
+      | Intl.NumberFormatOptions
+      | Intl.DateTimeFormatOptions
+      | string
+      | null,
     lang?: string,
   ): string;
 }
@@ -78,7 +83,7 @@ function fill(
     ? text.replace(/%\{([^}]+)\}/g, (_, k) => {
         const v = own(data, k);
         const [val, opts] = Array.isArray(v) ? v : [v];
-        const out = val?.toLocaleString?.(lang, opts) ?? val;
+        const out = val?.toLocaleString?.(lang, opts ?? undefined) ?? val;
         return out == null ? `%{${k}}` : String(out);
       })
     : text;
@@ -96,12 +101,16 @@ function fill(
  * exact locale key, or — when there is none — to the nearest one: the longest
  * key the language starts with at a subtag boundary (`ru-RU` matches `ru`,
  * and `zh-Hant-TW` matches `zh-Hant`, but `run-BI` does not match `ru`).
+ * Only that one locale is searched before the fallback: a key missing from an
+ * existing `en-GB` locale is not looked up in `en`, unless `en` is the fallback.
  *
  * Formatting follows the language the result comes from: a language with
  * translations (an exact entry, or its base such as `ru` for `ru-RU`) formats
- * with its full code; a language without an entry, and a key found only in
- * the fallback, format with the fallback instead, so a value never mixes one
- * language's text with another's formatting.
+ * with its own language, script, and region; a language without an entry, and a
+ * key found only in the fallback, format with the fallback instead, so a value
+ * never mixes one language's text with another's formatting. Other parts of the
+ * code, such as the `-u-nu-latn` extension, are dropped; pass the matching `Intl`
+ * option (`numberingSystem: "latn"`) instead.
  *
  * Language-sensitive formatting:
  * - [Intl.DateTimeFormat](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Intl/DateTimeFormat)
@@ -109,10 +118,10 @@ function fill(
  *
  * @category I18n
  *
- * @param locales A map of language codes to translation objects. Keys are matched case- and separator-insensitively, so `ru_RU` and `ru-RU` are equivalent.
+ * @param locales A map of language codes to translation objects. The codes are read once, so a language added to the map later is not found: list it from the start (`de: {}`) and fill it in when loaded, or call `i18n()` again. Keys are matched case- and separator-insensitively, so `ru_RU` and `ru-RU` are equivalent.
  * @param options Configuration options.
- * @param options.language Default language code; defaults to the browser language. Resolved case- and separator-insensitively; a regional code such as `"ru-RU"` (or `"ru_RU"`) uses the `"ru"` translations when it has no entry of its own.
- * @param options.fallback Fallback language code when the default is unavailable; defaults to `"en"`. Resolved case- and separator-insensitively; a regional code such as `"en-US"` (or `"en_US"`) uses the `"en"` translations when it has no entry of its own.
+ * @param options.language Default language code; defaults to the browser language when omitted or `null`. Resolved case- and separator-insensitively; a regional code such as `"ru-RU"` (or `"ru_RU"`) uses the `"ru"` translations when it has no entry of its own.
+ * @param options.fallback Fallback language code when the default is unavailable; defaults to `"en"` when omitted or `null`. Resolved case- and separator-insensitively; a regional code such as `"en-US"` (or `"en_US"`) uses the `"en"` translations when it has no entry of its own.
  * @returns A translation function. Missing keys, fallback misses, and keys naming a nested group instead of a string return the key itself. Each such key is also reported once per locale through `reportError` (or `console.error` where it is unavailable).
  *
  * @example
@@ -146,10 +155,12 @@ function fill(
  */
 export function i18n(
   locales: Record<string, Record<string, any>>,
-  options?: { language?: string; fallback?: string },
+  options?: { language?: string | null; fallback?: string | null },
 ): Translator {
-  const { language = globalThis.navigator?.language || "en", fallback = "en" } =
-    options ?? {};
+  // `null` counts as unset, as `localStorage.getItem()` returns it for a missing item.
+  const language =
+    options?.language ?? (globalThis.navigator?.language || "en");
+  const fallback = options?.fallback ?? "en";
   // Locale keys in matching form, longest first, so the nearest match is the
   // first that fits; the original key is kept for lookups.
   const keys = Object.keys(locales)
@@ -173,9 +184,10 @@ export function i18n(
     const curLang =
       lang ?? (typeof dataOrLang === "string" ? dataOrLang : language);
     // `null` is an object too, but `Intl` rejects it as options.
-    const data = (typeof dataOrLang === "object" && dataOrLang) || undefined;
+    const data = ((typeof dataOrLang === "object" && dataOrLang) ||
+      undefined) as Record<string, unknown> | undefined;
     const matched = find(curLang);
-    // Translations come from the matched locale; formatting keeps the full code.
+    // Translations come from the matched locale; formatting keeps the script and region.
     const effectiveLang = matched ? formatLang(curLang) : fallbackLang;
 
     if (typeof keyOrValue === "string") {

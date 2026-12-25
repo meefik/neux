@@ -67,6 +67,7 @@ suite("i18n", async () => {
     equal(t("date", { val: [d, day] }, "en"), "Date: Friday, January 1, 2021");
     equal(t(d, day, "en"), "Friday, January 1, 2021");
     equal(t(12345, null, "en"), "12,345", "`null` options format as none");
+    equal(t("number", { val: [12345, null] }, "en"), "Number: 12,345");
   });
 
   await test("returns unknown keys as-is and leaves missing placeholders intact", () => {
@@ -320,5 +321,21 @@ suite("i18n", async () => {
       "hello",
       "an unknown language has no fallback text",
     );
+  });
+
+  await test("uses the defaults for a `null` language and fallback", () => {
+    const tr = i18n(LOCALES, { language: null, fallback: null });
+
+    equal(tr("hello"), i18n(LOCALES)("hello"));
+    equal(tr("hello", "fr"), "Hello");
+  });
+
+  await test("accepts typed `Intl` options", () => {
+    const tr = i18n({}, { language: "en" });
+    const percent: Intl.NumberFormatOptions = { style: "percent" };
+    const long: Intl.DateTimeFormatOptions = { dateStyle: "long" };
+
+    equal(tr(1, percent), "100%");
+    equal(tr(new Date(2021, 0, 1), long), "January 1, 2021");
   });
 });

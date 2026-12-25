@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `i18n()` treats a `null` `language`, `fallback`, or placeholder options (`[value, null]`) as omitted instead of throwing.
+- `Translator` accepts values typed as `Intl.NumberFormatOptions` or `Intl.DateTimeFormatOptions`.
+
 ## [0.19.0] - 2026-10-21
 
 ### Changed
