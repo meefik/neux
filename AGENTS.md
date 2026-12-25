@@ -1,82 +1,70 @@
 # Neux — Agent Guide
 
-Lightweight frontend JS library for dynamic UIs via declarative elements and reactive signals.
+Neux is a lightweight, dependency-free frontend library for building dynamic UIs with declarative elements and reactive signals. This guide is for working on Neux itself; `SKILL.md` is for building apps with it.
 
 ## Tech Stack
 
-- TypeScript 6+ (strict; `tsc` targets ES2021, the Vite bundle targets ES2020 to match `browserslist`)
-- Node.js (build only, browser at runtime)
-- Type checking via `tsc`
-- Testing with `node:test` + `node:assert/strict` via `tsx` ES loader and JSDOM for DOM simulation
-- Vite (UMD + ESM)
-- Prettier (default config)
-- TypeDoc (HTML + markdown output)
-
-## Conventions
-
-- **Simple & minimal**: every byte ships to the browser, so choose the smallest correct solution and avoid speculative abstractions.
-- **TypeDoc on all exports**: include `@param`, `@returns`, `@throws` as needed. Concise prose, not inline notes.
-- **Naming**: `camelCase` (vars/functions), `PascalCase` (classes/types), `UPPER_SNAKE_CASE` (constants).
-- **Comments**: one module summary at the top (a TypeDoc `@module` block in public modules, a `//` line in internal ones); all others explain _why_ (quirks, pin reasons, fail-closed rules, non-obvious ordering), never _what_. No banners or change history. If code needs a comment to explain what it does, simplify the code.
+- TypeScript 6+ (strict); runs in browsers, Node.js is for development only
+- Vite for the ESM and UMD bundles, targeting ES2020 to match `browserslist` (`tsc` targets ES2021)
+- `node:test` with `tsx` and jsdom for tests
+- Prettier (default config) and TypeDoc (HTML and Markdown)
 
 ## Structure
 
 ```
-dist/         # Build output
-docs/         # Generated TypeDoc
-src/          # Source + co-located unit tests
-AGENTS.md     # AI agent guidelines
+src/          # Source with co-located tests
+  signal.ts   #   signal(), effect(), untrack()
+  render.ts   #   render(): elements, bindings, children diff, lifecycle events
+  i18n.ts     #   i18n()
+  helpers.ts  #   Internal utilities, not exported from the package
+  index.ts    #   Package entry point
+dist/         # Build output (generated, not in git)
+docs/         # TypeDoc output (generated, not in git)
+AGENTS.md     # This guide
 CHANGELOG.md  # Project changelog
-README.md     # Project README
-SKILL.md      # AI agent skill guidelines
+README.md     # User documentation, also the start page of the generated docs
+SKILL.md      # Skill for AI agents that use Neux, published with the package
 ```
 
 ## Commands
 
-| Command             | Does                                                                           |
-| ------------------- | ------------------------------------------------------------------------------ |
-| `npm install`       | Install dev dependencies                                                       |
-| `npm run build`     | Build (ESM + UMD) + TS declarations, then check `dist/` against `browserslist` |
-| `npm test`          | Run unit tests with coverage                                                   |
-| `npm run docs`      | Generate docs → `docs/`                                                        |
-| `npm run typecheck` | Type-check only                                                                |
-| `npm run format`    | Format sources and docs (Prettier)                                             |
+| Command             | Does                                                                               |
+| ------------------- | ---------------------------------------------------------------------------------- |
+| `npm install`       | Install dev dependencies                                                           |
+| `npm run typecheck` | Type-check the source, tests, and config                                           |
+| `npm test`          | Run the tests with coverage; fails below 95% branch coverage                       |
+| `npm run format`    | Format the source, docs, and config with Prettier                                  |
+| `npm run build`     | Build the bundles and type declarations, then check `dist/` against `browserslist` |
+| `npm run docs`      | Generate `docs/`, including `docs/llms.txt` (the README plus the module index)     |
+
+Run one test file with `node --import tsx --test src/signal.test.ts`.
+
+## Conventions
+
+- **Simple and minimal**: every byte ships to the browser, so choose the smallest correct solution and avoid speculative abstractions.
+- **Naming**: `camelCase` for variables and functions, `PascalCase` for types, `UPPER_SNAKE_CASE` for module constants.
+- **TypeDoc on all exports**: concise prose, with `@param`, `@returns`, and `@throws` as needed.
+- **Comments**: start each module with a summary (a TypeDoc `@module` block in public modules, a `//` line in internal ones). Internal functions and types may have a short doc comment. All other comments explain _why_ (quirks, non-obvious ordering, fail-closed rules), never _what_: if code needs that, simplify it. No banners or change history.
 
 ## Testing
 
-- **Location**: tests live alongside source (`src/**/*.test.ts`).
-- **Coverage**: `npm test` fails when branch coverage drops below 95%.
-- **Structure**: follow **Arrange → Act → Assert**.
-- **No redundancy**: each test covers a distinct behavior or branch; don't duplicate assertions already covered elsewhere or test the same path with trivially different inputs.
-- **Tooling**: only `node:test`, `node:assert/strict`, and `jsdom` (for tests that touch the DOM); no external test libraries. Import Node built-ins with the `node:` prefix.
+- Put tests next to the source (`src/**/*.test.ts`) and structure them as **Arrange → Act → Assert**.
+- Each test covers a distinct behavior or branch. Do not repeat assertions made elsewhere, or test the same path with trivially different inputs.
+- Use only Node built-ins (`node:test`, `node:assert/strict`, always with the `node:` prefix) and jsdom for the DOM; no other test libraries.
 
-## Docs
+## Changelog, Commits, and Releases
 
-Run `npm run docs` to regenerate TypeDoc. Output includes HTML and Markdown documentation, plus `docs/llms.txt` (a copy of `docs/README.md`: the README merged with the module index).
-
-## Releases
-
-- **Semver**: This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Bump the version with `npm version [major|minor|patch]`.
-- **Changelog**: Update `CHANGELOG.md` under the `[Unreleased]` heading when making changes. Follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) conventions — use categorized entries (`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security`) with bullet-point descriptions of each change.
-- **Commits**: Follow Conventional Commits format: `<type>: <description>`. Use the type that best matches the change:
-
-  | Type       | When to use                                             |
-  | ---------- | ------------------------------------------------------- |
-  | `feat`     | New feature or functionality                            |
-  | `fix`      | Bug fix                                                 |
-  | `docs`     | Documentation-only changes                              |
-  | `refactor` | Code change that neither fixes a bug nor adds a feature |
-  | `test`     | Adding or updating tests                                |
-  | `chore`    | Maintenance, dependencies, tooling, or configuration    |
-
-  Do NOT create git commits unless explicitly asked.
+- Add user-facing changes to `CHANGELOG.md` under `[Unreleased]`, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/): `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or `Security`.
+- Do NOT create git commits unless explicitly asked. Use Conventional Commits, `<type>: <description>`, with the type `feat`, `fix`, `docs`, `refactor` (no change in behavior), `test`, or `chore` (tooling, dependencies, configuration).
+- Releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): bump the version with `npm version [major|minor|patch]`.
 
 ## Dev Checklist
 
-1. Edit source in `src/`
-2. Add/update tests alongside the source file
-3. Add/update TypeDoc for public API changes
-4. Run `npm test` — ensure all tests pass
-5. Run `npm run format`; review comments for grammar and spelling
-6. Run `npm run build` — clean compile
-7. Verify correctness: no oversights, regressions, or missed requirements
+1. Edit the source and add or update its tests
+2. For public API changes, update TypeDoc, `README.md`, and `SKILL.md`
+3. Update `CHANGELOG.md`
+4. Run `npm run typecheck`: neither the tests nor the build check the types in test files
+5. Run `npm test`
+6. Run `npm run format`, and review comments for grammar and spelling
+7. Run `npm run build`
+8. Check for oversights, regressions, and missed requirements
