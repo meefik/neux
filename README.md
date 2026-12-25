@@ -127,10 +127,10 @@ The `el` variable will contain an HTML element with the following markup:
 - `className`: A class name or an array of them. They replace the classes the element already has, including those from `use`. Entries are split on whitespace; `null`, `undefined`, and booleans are skipped, so `cond && "active"` is safe.
 - `classList`: An alias of `className`. Both set the same class list, so use only one of them.
 - `style`: A map of inline styles, in camelCase (`backgroundColor`) or kebab-case (`background-color`). A value with `!important` is ignored, as in `element.style`: use a class, or `attributes: { style: "color: red !important" }` instead of `style`.
-- `attributes`: A map of HTML attributes. Values are converted to strings, so `disabled: false` still disables the element: set boolean attributes as element properties instead.
+- `attributes`: A map of attributes that are not element properties, such as `aria-label` and all SVG and MathML attributes (`viewBox`, `d`, `fill`). As direct keys of the config they are ignored without an error. Values are converted to strings, so `disabled: false` still disables the element: set boolean attributes as element properties instead.
 - `dataset`: A map of `data-*` attributes with camelCase keys (`userId` sets `data-user-id`). A kebab-case key throws a `SyntaxError`.
-- `children`: A child or an array of them, which may be nested. A child is a config, a `Node`, a string, or a number; `null`, `undefined`, and booleans are skipped. A `DocumentFragment` contributes its child nodes, which empties it, so a function must not return the same one again.
-- `on`: A map of event handlers, including the [lifecycle events](#lifecycle-events).
+- `children`: A child or an array of them, which may be nested. A child is a config, a `Node`, a string, or a number; `null`, `undefined`, and booleans are skipped. A function inside the array is ignored: make the whole `children` a function, or wrap the changing part in an element of its own. A `DocumentFragment` contributes its child nodes, which empties it, so a function must not return the same one again.
+- `on`: A map of event handlers, including the [lifecycle events](#lifecycle-events). A handler next to `on`, such as a `mounted` key in the config itself, does not work.
 - `shadowRootMode`: `"open"` or `"closed"` attaches a [shadow root](https://developer.mozilla.org/docs/Web/API/Web_components/Using_shadow_DOM), and `children` render into it.
 - `adoptedStyleSheets`: An array of [CSSStyleSheet](https://developer.mozilla.org/docs/Web/API/CSSStyleSheet) objects for that shadow root.
 - `namespaceURI`: The [XML namespace](https://developer.mozilla.org/docs/Web/API/Document/createElementNS). Rarely needed, as SVG and MathML are detected from the tag name or inherited from the parent element or the target.
@@ -345,6 +345,7 @@ delete state.double;
 A computed getter is re-evaluated on every read, so an effect that reads it re-runs whenever a property the getter reads changes.
 
 - Nested plain objects and arrays are reactive too. Class instances, `Map`, `Set`, `Date`, and objects with a null prototype are returned as is and are not reactive: replace them instead of mutating them. Do not pass a class instance to `signal()` itself.
+- `signal()` does not copy the object you pass: changing the signal changes that object. Pass `structuredClone(data)` to keep the original as it is.
 - Change the properties of a signal rather than reassigning the variable that holds it, as existing bindings keep using the old one.
 - An object read from a signal is a proxy, not the original, so `state.items.includes(original)` is `false`. Compare a field such as `id`, or use an item read from the signal. Likewise, a method reads as a bound copy, not as the original function.
 - Keep `Object.freeze()` data outside the signal: reading a nested object, array, or method of a frozen object throws a `TypeError`.
@@ -395,8 +396,20 @@ list[0].text = "Item 1 was changed";
 
 A `children` function re-runs when the list changes, but only the DOM nodes that differ are replaced. A new child that equals an existing one (same tag, attributes, and children) is dropped, and the existing one is kept **with its old functions and event handlers**. Therefore:
 
-- **Give each child a unique attribute**, such as `dataset: { id: item.id }`. Without it, after removing the first of two identical rows with a "Delete" button, the remaining button may still act on the removed item.
+- **Give each child a unique attribute**, such as `dataset: { id: item.id }`. Without it, after removing the first of two identical rows with a "Delete" button, the remaining button may still act on the removed item. The same goes for a single child, such as a form that shows one record at a time.
+- **Keep the item objects when you reload data.** A kept child still uses the item it was created with, so if a new object with the same `id` takes its place, the child goes on reading and changing the old one. Copy the new data into the existing items instead:
+
+  ```js
+  function setItems(items) {
+    const old = new Map(state.items.map((item) => [item.id, item]));
+    state.items = items.map((item) =>
+      Object.assign(old.get(item.id) ?? {}, item),
+    );
+  }
+  ```
+
 - **Use functions for properties** such as `checked` or `value` (`checked: () => item.done`). They are not compared, so a plain value is ignored when the existing child is kept.
+- **Do not search the data in the functions of every row**, such as `state.items.find(…)`: each row then depends on the whole list, and with 1,000 rows one change can take seconds. Pass the row what it needs instead, such as its item and the list it is in: `column.cards.map((card) => Card(card, column))`. Searching in event handlers is fine.
 - Shadow roots and the `content` of a `template` are not compared either, so children that differ only there need a unique attribute too.
 
 ### Async functions

@@ -5,7 +5,16 @@ description: Keeps real DOM in sync with reactive signals through plain config o
 
 # Neux — Developer Skill
 
-Neux keeps the real DOM **in sync** with reactive signal state through plain config objects, with no JSX, compiler, or virtual DOM. Follow the steps to create, mount, and sync UI correctly.
+Neux keeps the real DOM **in sync** with reactive signals through plain config objects: no JSX, compiler, or virtual DOM.
+
+## Rules to check in every component
+
+Breaking one of these gives wrong behavior **without an error**:
+
+1. **Identity:** when a `children` function re-runs, a new child that looks like an existing one (tag, attributes, content) is dropped, and the old one stays **with its old handlers and data**. So give every child made from data a `dataset: { id }`: list rows, generated buttons, and a single form or panel that shows one record at a time.
+2. **Fresh data:** a kept child also keeps the `item` it was created with, in its handlers too. So change items in place and merge reloaded data into them ([step 5](#5-render-lists-reactively)): if new objects replace them, old rows go on reading and changing the old ones. A reusable component cannot rely on its caller for that: key its rows by the object.
+3. **Dynamic means a function:** `textContent: () => state.name`. A plain value is set once. A function inside a `children` **array** is ignored: make the whole `children` a function, or wrap the dynamic part in an element of its own.
+4. **Handlers go in `on`**, `mounted` too. **Attributes without a property go in `attributes`:** `aria-*`, and everything in SVG. As direct keys (`click`, `mounted`, `aria-label`, `viewBox`) they do nothing.
 
 ## Process
 
@@ -39,11 +48,12 @@ const state = signal({
 });
 ```
 
-- A **signal** is a `Proxy` of a plain object or array. Reads inside a running effect or binding are tracked, also through getters and methods. Writes schedule one batched re-run per tick (`setTimeout`), however many properties changed.
-- Nested plain objects and arrays are reactive too, including ones assigned later (`state.items = []`). Class instances, `Map`, `Set`, `Date`, and null-prototype objects are returned as is and are not reactive: replace them instead of mutating them. Do not pass a class instance to `signal()` itself.
-- An item read from a signal is a proxy, not the original: `state.items.includes(original)` is `false`. Compare a field such as `id`, or an item read from the signal (`state.selected === state.items[0]` works). Likewise, a method reads as a bound copy, not as the original function.
-- Keep `Object.freeze()` data outside the signal: reading a nested object, array, or method of a frozen object throws a `TypeError`.
-- Assign properties; `Object.defineProperty()` does not re-run effects.
+- A **signal** is a `Proxy` of a plain object or array. Effects and bindings track what they read, also through getters and methods, and keys that do not exist yet. Writes, including `delete` and array methods, schedule one batched re-run per tick (`setTimeout`); to read the updated DOM, first `await new Promise((r) => setTimeout(r))`.
+- `signal()` does not copy: writes change the object you pass. Pass `structuredClone(data)` if the caller still needs it unchanged. To copy a signal, use spread or JSON: `structuredClone(state)` throws.
+- `sort()` and `reverse()` change the list itself: in a getter or binding use a copy, `[...this.items].sort(…)`.
+- Nested plain objects and arrays are reactive too, including ones assigned later (`state.items = []`). Class instances, `Map`, `Set`, `Date`, and null-prototype objects are not: replace them instead of mutating them, and do not pass one to `signal()` itself.
+- An item read from a signal is a proxy (the same one on every read), not the original: `state.items.includes(original)` is `false`. Compare a field such as `id`, or an item read from the signal (`state.selected === state.items[0]` works). Such items can be put back or moved to another list: `state.done.push(state.items[0])`.
+- Keep `Object.freeze()` data outside the signal: reading an object, array, or method in it throws a `TypeError`. `Object.defineProperty()` does not re-run effects.
 
 **Done when:** state shape matches the UI requirements, mutations are methods, and derived values are getters.
 
@@ -94,6 +104,8 @@ function Form({ onSubmit }) {
 }
 ```
 
+To show and hide a part, use `hidden: () => !state.open` to keep its DOM, typed text included, or `children: () => (state.open ? Panel() : null)` to create and remove it.
+
 **Done when:** every reusable UI unit is a component function, with its own state where needed.
 
 ### 3. Mount with render
@@ -108,11 +120,19 @@ render(App(), document.body); // or a selector: render(App(), "#app")
 - Without a target, or when the selector matches nothing, the nodes stay detached and the root gets no `mounted` event (its children do).
 - An error thrown by a binding of the config on its first run is thrown by `render()`, and nothing stays in the target. One inside the result of a `children` function is reported instead (see step 4).
 
+To take down an app or widget with its bindings and cleanup, let a `children` function remove it:
+
+```js
+const root = signal({ open: true });
+render({ children: () => (root.open ? App() : null) }, "#app");
+root.open = false; // on the next tick: `removed` and the `mounted` cleanup
+```
+
 **Done when:** `render()` returns without error and the target contains the expected nodes.
 
 ### 4. Bind reactive properties in configs
 
-A function value is a **binding**: it re-runs when the signals it reads change. Any other value is set once. In bindings and event handlers, `this` is the element (use `function` or method syntax, not an arrow).
+A function value is a **binding**: it re-runs when the signals it reads change. In bindings and event handlers, `this` is the element (use `function` or method syntax, not an arrow).
 
 ```js
 render(
@@ -127,42 +147,53 @@ render(
 );
 ```
 
-| Key                       | Value                                                                                                                                                                                                                                  |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tagName`                 | Tag name, `"div"` by default.                                                                                                                                                                                                          |
-| `use`                     | [Selector, HTML markup, or an existing element](#the-use-key); overrides `tagName`.                                                                                                                                                    |
-| `className` / `classList` | Aliases, so set only one. A class name or an array of them; replaces the classes the element has, including those from `use`. Entries are split on whitespace; `null`, `undefined`, and booleans are skipped.                          |
-| `style`                   | Map of styles in camelCase or kebab-case. `!important` is ignored: use a class or `attributes: { style: "color: red !important" }` instead.                                                                                            |
-| `attributes`              | Map of attributes that are not properties (`aria-label`). Values become strings, so `disabled: false` still disables: set `disabled` as an element property.                                                                           |
-| `dataset`                 | Map of `data-*` attributes with camelCase keys (`userId` → `data-user-id`); a kebab-case key throws.                                                                                                                                   |
-| `children`                | A child or a (nested) list: configs, nodes, strings, and numbers; `null`, `undefined`, and booleans are skipped. A `DocumentFragment` is emptied, so do not return the same one twice. Children of a `template` go into its `content`. |
-| `on`                      | Map of event handlers, including the [lifecycle events](#7-use-lifecycle-events).                                                                                                                                                      |
-| `shadowRootMode`          | `"open"` or `"closed"`: attaches a shadow root, and `children` render into it.                                                                                                                                                         |
-| `adoptedStyleSheets`      | `CSSStyleSheet[]` for that shadow root.                                                                                                                                                                                                |
-| `namespaceURI`            | Rarely needed: SVG and MathML are detected from the tag or inherited from the parent or target.                                                                                                                                        |
-| any other key             | Element property: `value`, `checked`, `disabled`, `textContent`, `htmlFor`, or one of a custom element. A function nested in an object value (`data: { label: () => … }`) is assigned as is, not bound.                                |
+| Key                       | Value                                                                                                                                                                                                                                                                                              |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tagName`                 | Tag name, `"div"` by default.                                                                                                                                                                                                                                                                      |
+| `use`                     | [Selector, HTML markup, or an existing element](#the-use-key); overrides `tagName`.                                                                                                                                                                                                                |
+| `className` / `classList` | Aliases, so set only one. A class name or an array of them; replaces the classes the element has, including those from `use`. Entries are split on whitespace; `null`, `undefined`, and booleans are skipped.                                                                                      |
+| `style`                   | Map of styles in camelCase or kebab-case. `!important` is ignored: use a class or `attributes: { style: "color: red !important" }` instead.                                                                                                                                                        |
+| `attributes`              | Map of attributes that are not properties: `aria-label`, `role`, and every SVG and MathML attribute (`viewBox`, `d`, `x`, `fill`). Values become strings, so `disabled: false` still disables: set `disabled` as an element property.                                                              |
+| `dataset`                 | Map of `data-*` attributes with camelCase keys (`testid` → `data-testid`, `userId` → `data-user-id`); a kebab-case key throws. Values become strings.                                                                                                                                              |
+| `children`                | A child or a (nested) list: configs, nodes, strings, and numbers; `null`, `undefined`, and booleans are skipped. A `DocumentFragment` is emptied, so do not return the same one twice. Children of a `template` go into its `content`.                                                             |
+| `on`                      | Map of event handlers, including the [lifecycle events](#7-use-lifecycle-events).                                                                                                                                                                                                                  |
+| `shadowRootMode`          | `"open"` or `"closed"`: attaches a shadow root, and `children` render into it.                                                                                                                                                                                                                     |
+| `adoptedStyleSheets`      | `CSSStyleSheet[]` for that shadow root.                                                                                                                                                                                                                                                            |
+| `namespaceURI`            | Rarely needed: SVG and MathML are detected from the tag or inherited from the parent or target.                                                                                                                                                                                                    |
+| any other key             | Element property: `value`, `checked`, `disabled`, `textContent`, or one of a custom element. Use the property name (`htmlFor`, `readOnly`, `colSpan`): an attribute name such as `for` is ignored. A function nested in an object value (`data: { label: () => … }`) is assigned as is, not bound. |
 
 `className`, `children`, `style`, `attributes`, `dataset`, each entry of those three maps, and any element property accept a binding.
 
 - **Clearing:** `null` or `undefined` removes the attribute, style, or `data-*` entry, and restores the original value of an element property. A property, `className`, or `children` that is nullish from the start is not written, so what `use` brought stays (pass `[]` to remove its classes or children).
-- **Order:** `value` and `selectedIndex` are applied after the other keys, and `multiple` before them, so their place in the config does not matter.
+- **Order:** `value` and `selectedIndex` are applied after the other keys, and `multiple` before them, wherever they are in the config.
+- **Inputs:** a `value` binding writes only when its result changes, so it does not clear typed text while the state is `""` already. Write the text to the state on `input`, or call `this.reset()` in the form's `submit`.
+- **Select:** if the options arrive after the value, read them in the binding too, in any key order: `value: () => (state.options.length ? state.selected : "")`. With `multiple`, bind `selected` on each option instead.
 - **Errors:** a binding that throws on a re-run is reported through `reportError` and stops updating for good; handle expected errors inside it.
-- **Async:** a binding may return a `Promise`; only the latest result is applied, and a rejection is reported without stopping the binding. Only reads before the first `await` are tracked, and a signal list returned as is does not track its items: copy it (`[...state.items]`) before the first `await`.
+- **Async:** a binding may return a `Promise`; only the latest result is applied, the old one stays until then, and a rejection is reported without stopping the binding. To show loading and error states, keep them in the signal. Only reads before the first `await` are tracked, and a signal list returned as is does not track its items: copy it (`[...state.items]`) before the first `await`.
 
 ```js
-const posts = signal({ page: 1 });
-render(
-  {
-    children: async () => {
-      const res = await fetch(
-        `https://jsonplaceholder.typicode.com/posts/${posts.page}`,
-      );
-      const post = await res.json();
-      return [{ tagName: "h3", textContent: post.title }];
-    },
+const post = {
+  children: async () => {
+    const res = await fetch(`/posts/${state.count}`);
+    return { tagName: "h3", textContent: (await res.json()).title };
   },
-  document.body,
-);
+};
+```
+
+SVG needs no namespace, only `attributes`. `className`, `style`, `dataset`, `textContent`, and `on` work as usual:
+
+```js
+const chart = {
+  tagName: "svg",
+  attributes: { viewBox: "0 0 100 10" },
+  children: [
+    {
+      tagName: "rect",
+      className: () => state.count > 5 && "high",
+      attributes: { height: 10, width: () => state.count },
+    },
+  ],
+};
 ```
 
 **Done when:** all dynamic properties are functions and static values are set directly.
@@ -170,31 +201,54 @@ render(
 ### 5. Render lists reactively
 
 ```js
+const Row = (item) => ({
+  tagName: "li",
+  dataset: { id: item.id }, // identity
+  className: () => item.done && "done",
+  textContent: () => item.text,
+  on: { click: () => state.toggle(item.id) },
+});
+
 render(
-  {
-    tagName: "ul",
-    children: () =>
-      state.items.map((item) => ({
-        tagName: "li",
-        // identity: tells equal-looking items apart
-        dataset: { id: item.id },
-        // bound on its own, so a new text does not re-run `children`
-        textContent: () => item.text,
-      })),
-  },
+  { tagName: "ul", children: () => state.items.map((item) => Row(item)) },
   document.body,
 );
+
+// new data (a reload, an undo): keep the item objects that the rows hold
+function setItems(list) {
+  const old = new Map(state.items.map((i) => [i.id, i]));
+  state.items = list.map((i) => Object.assign(old.get(i.id) ?? {}, i));
+}
 ```
 
-A `children` binding re-runs when the list changes, but only DOM nodes that differ are replaced. A new child that equals an existing one (`isEqualNode`: tag, attributes, and light DOM children) is dropped, and **the existing one is kept with its old bindings and handlers**. Therefore:
+When the list changes, each new child is compared with the existing ones (`isEqualNode`: tag, attributes, and light DOM children): if one is equal, **it is kept with its old bindings and handlers, and the new one is dropped**. A kept child is moved when the order changes; it keeps its DOM state and gets no `removed` or `mounted`. Therefore:
 
-- Give every child a distinguishing attribute (`id`, `data-id`), static or bound. Without it, removing the first of two identical rows can leave its handlers on the remaining one.
-- Bind properties such as `checked` or `value` (`checked: () => item.done`). They are not compared, so a plain `checked: item.done` is ignored when the old child is kept.
+- Without an id, removing the first of two identical rows can leave its handlers on the other one, and a form switched from record 1 to 2 stays the form of record 1 and saves to it. If the data has no id, add a counter.
+- **Reusable components** (a table, a list) get their rows from outside and cannot merge them. There an id or `rowKey` is not enough: use the object itself as the identity, so that a replaced object gets a new row, with handlers for the new object:
+
+  ```js
+  const keys = new WeakMap();
+  let last = 0;
+  const keyOf = (item) => {
+    if (!keys.has(item)) keys.set(item, ++last);
+    return keys.get(item);
+  };
+  const List = ({ rows, view }) => ({
+    children: () =>
+      rows().map((row) => ({
+        dataset: { key: keyOf(row) },
+        children: view(row),
+      })),
+  });
+  ```
+
+- Do not search the data (`find`, `findIndex`, `some`) in the bindings of every row, for the item or for the list it is in: with 1,000 rows, one change takes seconds. Pass both to the row instead: `column.cards.map((card) => Card(card, column))`. Searching in event handlers is fine.
+- Bind properties such as `checked` or `value` (`checked: () => item.done`). They are not compared, so a plain `checked: item.done` is lost when the old child is kept.
 - Shadow roots and `template` content are not compared either: children that differ only there need the attribute too.
-- A `Node` you return, such as a cached component, follows the same rule: if an equal child is there, that one stays and yours is not shown.
+- The rule also applies to a `Node` you return, such as a cached component: if an equal child is there, yours is not shown.
 - A binding may return a signal list or map as is (`children: () => state.items`), and changing its items re-runs it. A field of a config in that list needs a function of its own.
 
-**Done when:** the list is correct after push, splice, and item changes, and every child has a distinguishing attribute.
+**Done when:** the list is correct after push, splice, and item changes, and every child has its id.
 
 ### 6. Handle side effects with effect
 
@@ -216,7 +270,7 @@ effect(() => {
 });
 ```
 
-- The getter runs immediately, and its reads are tracked anew on every run. A returned `Promise` passes its resolved value to the setter, unless the effect re-ran or was disposed meanwhile.
+- The getter runs immediately, then the setter with its result, also the first time. Reads of the getter are tracked anew on every run. The setter's return value is ignored: keep what it creates (a timer) in a variable and clear it on the next run. A returned `Promise` passes its resolved value to the setter, unless the effect re-ran or was disposed meanwhile.
 - An effect is not re-run by writes made in its own getter (also inside `untrack()`), but it is by writes made in its setter.
 - An error of the first getter run is thrown to the caller. A later one is reported through `reportError` (or `console.error`) and stops the effect for good. A rejected promise or an error in the setter is only reported.
 - An effect created inside another one is not disposed when the outer one re-runs: dispose it there first, or copies pile up.
@@ -270,10 +324,10 @@ const t = i18n(
 
 t("greeting", { name: "Ana" }); // Hello, Ana!
 t("nav.home"); // Home
-t("nav.home", "es"); // Inicio
+t("nav.home", "es"); // Inicio, the same as t("nav.home", {}, "es")
 t("greeting", { name: "Ana" }, "es"); // Hola, Ana!
 
-// Intl formatting: [value, options] in a placeholder, or a number or date directly
+// Intl formatting: a number or Date, or [value, options], in a placeholder; or as the first argument
 t("price", { amount: [1234.5, { style: "currency", currency: "EUR" }] }); // Price: €1,234.50
 t(new Date(2026, 6, 30), { dateStyle: "long" }); // July 30, 2026
 ```
@@ -289,9 +343,10 @@ render(
 ```
 
 - A code matches the nearest locale, ignoring case and `_`/`-`: `es-MX` uses `es`. A key missing there is looked up only in the fallback, so keep a regional locale such as `en-GB` complete.
+- There are no plural rules: choose the key yourself, `t(n === 1 ? "items.one" : "items.other", { n }, lang)`.
 - A key found nowhere, or one that names a group (`"nav"`), is returned as is and reported once per locale through `reportError`. A placeholder without a value stays in the text.
 - Formatting follows the locale the text comes from. Only the language, script, and region of a code count: pass `numberingSystem: "latn"` as an option, not `ar-u-nu-latn`.
-- Locale codes are read once. To load a locale later, list it from the start (`de: {}`) and assign it to the map when loaded.
+- Locale codes are read once. To load a locale later, list it from the start (`de: {}`), assign it to the object you passed (`locales.de = await load("de")`), and only then switch the language signal.
 
 **Done when:** all user-facing strings go through `t()`.
 
@@ -324,6 +379,7 @@ render({ use: document.querySelector("#app"), className: "ready" });
 
 - In a selector, `.` and `#` always start a new class or id: set a class such as `p-1.5` with `className`. Others (`md:flex`, `w-1/2`) are fine.
 - A string with a `<` or inner whitespace is markup, and markup without an element renders an empty `div`. It is parsed as HTML: for a lone `<circle/>`, use `tagName: "circle"`.
+- An existing element stays where it is if you pass no target. It keeps its classes, content, and children unless you set `className`, `textContent`, or `children`; to add a class, list the old ones too, or use `this.classList` in a handler. In a custom element, call `render({ use: this, shadowRootMode: "open", … })` in the constructor.
 - Render an existing element only once, or its listeners and bindings are attached twice.
 
 ### Refresh a binding manually
@@ -337,13 +393,14 @@ element.dispatchEvent(
 );
 ```
 
-Static values, parents, and children are not refreshed.
+The bindings run at once, also firing `updated`. Static values, parents, and children are not refreshed.
 
 ### Exported TypeScript types
 
+- `signal(value)` returns the type of `value`; give it explicitly for `null` or empty lists: `signal<State>({ items: [], error: null })`
 - `ElementConfig` — an element config; `NodeConfig` — any single child value; `NodeConfigList` — a (nested) list of them
-- `ReactiveProperty<T>` — a `T`, or a function that returns a `T` or `Promise<T>`
-- `ElementFunction<A, R>` — a function with the element as `this`: an `HTMLElement`, unless it declares another type (`this: HTMLInputElement`, `this: SVGElement`, `this: MathMLElement`)
+- `ReactiveProperty<T>` — a `T`, or a function that returns a `T` or `Promise<T>`; for a component prop that you read yourself, `T | (() => T)` is easier
+- `ElementFunction<A, R>` — a function with the element as `this`: an `HTMLElement`, unless it declares another type: `on: { input(this: HTMLInputElement) { … } }` (also `SVGElement`, `MathMLElement`). A native event is `any` until you annotate it: `click(event: MouseEvent)`
 - `ClassName` — one `className` entry
 - `ElementLifecycle` — handlers of `mounted`, `removed`, and `updated`
 - `Translator` — the function returned by `i18n()`
